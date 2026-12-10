@@ -428,7 +428,7 @@ function fixture() {
     unlocks: () => unlocks,
     networkCalls: () => networkCalls,
     setLeaseState: (state: string) => (leaseState = state),
-    launch: () =>
+    launch: (provider?: Parameters<typeof launchAssignments>[4]) =>
       launchAssignments(
         directory,
         async () => {
@@ -437,6 +437,7 @@ function fixture() {
         },
         () => now,
         network,
+        provider,
       ),
     cleanup: () => rmSync(directory, { recursive: true, force: true }),
   };
@@ -1088,5 +1089,115 @@ test("missing native custody files deny before unlocking any vault", async () =>
     } finally {
       f.cleanup();
     }
+  }
+});
+
+test("selected note approval without private custody holds before evidence, vault, storage or listen", async () => {
+  const f = fixture();
+  try {
+    Object.assign(f.config, {
+      requireCommittedNoteApproval: true,
+      nativeNoteAcceptance: {
+        journalId: randomUUID(),
+        pinDigest: "c".repeat(64),
+      },
+    });
+    f.save();
+    rmSync(join(f.directory, "native-assignments-evidence.json"));
+    assert.equal(await f.launch(), null);
+    assert.equal(
+      await f.launch({ offer: async () => {}, publish: async () => {} } as any),
+      null,
+    );
+    assert.equal(f.unlocks(), 0);
+    assert.equal(f.networkCalls(), 0);
+    assert.equal(existsSync(join(f.directory, "assignment-service.db")), false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("native launcher keeps acceptance readback private and holds on missing or changed journal identity", async () => {
+  const f = fixture();
+  let service: Awaited<ReturnType<typeof f.launch>> | undefined;
+  try {
+    const id = f.assignment.assignmentId,
+      epoch = f.config.review.epoch;
+    const pin = {
+      assignment: f.assignment,
+      originalOperationId: id,
+      nativeEpoch: epoch,
+      runtimeLeaseId: f.identity.leaseId,
+    };
+    const pinDigest = digest(pin);
+    f.config.review.completeTask = false;
+    Object.assign(f.config, {
+      requireCommittedNoteApproval: true,
+      nativeNoteAcceptance: { journalId: randomUUID(), pinDigest },
+    });
+    f.save();
+    const ticket = randomUUID(),
+      deadline = f.now + 1000;
+    let calls = 0;
+    service = await f.launch({
+      async offer(assignmentId) {
+        assert.equal(assignmentId, id);
+        calls++;
+        return {
+          state: "pending",
+          handoff: { assignmentId, ticket, expiresAt: deadline },
+        };
+      },
+      async publish(assignmentId, handoff) {
+        assert.equal(assignmentId, id);
+        assert.equal(handoff, ticket);
+        calls++;
+        return {
+          state: "ready",
+          validUntil: deadline,
+          review: f.config.review,
+        };
+      },
+      async inspect(assignmentId) {
+        assert.equal(assignmentId, id);
+        calls++;
+        return { state: "eligible", validUntil: deadline };
+      },
+    });
+    assert.ok(service?.readNativeAcceptance);
+    assert.equal(calls, 0);
+    const client = nativeAssignmentServiceClient(service.environment)!;
+    const approval = await client.execute(
+      { kind: "note-approval", epoch, assignmentId: id },
+      AbortSignal.timeout(3000),
+    );
+    assert.equal(approval.status, 200);
+    assert.deepEqual((await approval.json()).acceptance, {
+      handoffId: ticket,
+      originalOperationId: id,
+      nativeEpoch: epoch,
+      pinDigest,
+      validUntil: deadline,
+    });
+    assert.equal(calls, 3);
+    const meta = {
+      handoffId: randomUUID(),
+      originalOperationId: id,
+      nativeEpoch: epoch,
+      pinDigest,
+      validUntil: f.now + 1000,
+    };
+    assert.deepEqual(service.readNativeAcceptance(pin, meta), {
+      state: "unknown",
+    });
+    assert.equal(existsSync(join(f.directory, "assignment-service.db")), false);
+    assert.deepEqual(Object.keys(service.environment).sort(), [
+      "BITTREES_ASSIGNMENT_HELPER_TOKEN",
+      "BITTREES_ASSIGNMENT_HELPER_URL",
+    ]);
+    assert.equal(f.networkCalls(), 0);
+  } finally {
+    await service?.close();
+    f.cleanup();
   }
 });

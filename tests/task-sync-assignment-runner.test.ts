@@ -12,6 +12,8 @@ for (const mode of [
   "success",
   "revoked",
   "lost-write",
+  "note-lost-write",
+  "note-lost-central",
   "lost-inference",
   "changed",
   "revoked-in-queue",
@@ -117,7 +119,15 @@ for (const mode of [
           );
         }
         receipts.set(url.href, receipt);
-        if (mode === "lost-write" && url.origin === "https://crm.bittrees.org")
+        if (
+          mode === "note-lost-central" &&
+          url.origin === "https://workflow.bittrees.org"
+        )
+          throw Error("Workflow committed, response lost");
+        if (
+          (mode === "lost-write" || mode === "note-lost-write") &&
+          url.origin === "https://crm.bittrees.org"
+        )
           throw Error("CRM committed, response lost");
         return Response.json(receipt);
       },
@@ -146,7 +156,25 @@ for (const mode of [
           runner.close();
           runner = new AssignmentRunner(path, vault, host);
         }
-        if (mode === "lost-inference")
+        if (mode === "note-lost-write") {
+          const n = calls.length;
+          assert.deepEqual(await runner.run(assignment, signal, true), {
+            state: "held",
+            reason: "crm-receipt-confirmed",
+          });
+          assert.equal(calls.length, n + 1);
+          assert.match(calls[n]!, /^GET .*?results/);
+          assert.equal(receipts.size, 1);
+        } else if (mode === "note-lost-central") {
+          const count = calls.length;
+          assert.deepEqual(await runner.run(assignment, signal, true), {
+            state: "completed",
+            runId,
+          });
+          assert.equal(receipts.size, 2);
+          assert.equal(calls.length, count + 1);
+          assert.match(calls[count]!, /^GET /);
+        } else if (mode === "lost-inference")
           assert.deepEqual(await run(), {
             state: "held",
             reason: "inference-uncertain",

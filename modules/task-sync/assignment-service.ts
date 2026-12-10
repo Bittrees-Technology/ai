@@ -1,3 +1,11 @@
+import {
+  noteAcceptanceScope,
+  noteAcceptanceMetadata,
+  recordNoteAcceptance,
+  checkNoteRecovery,
+  createNoteReservationTables,
+  hasNoteTable,
+} from "./note-acceptance.js";
 import Database from "better-sqlite3";
 import { z } from "zod";
 import type { Vault } from "../storage/vault.js";
@@ -21,12 +29,15 @@ type Hold =
   | "native-unavailable"
   | "model-changed"
   | "source-or-authority"
+  | "note-intake-reserved"
+  | "note-intake-unconfirmed"
   | "attempt-budget"
   | "inference-unconfirmed"
   | "invalid-model-result"
   | "validation-required"
   | "validation-rejected"
   | "completion-unconfirmed"
+  | "crm-receipt-confirmed"
   | "source-finalization-unconfirmed"
   | "source-finalization-approval-unavailable";
 export class AssignmentService {
@@ -189,7 +200,7 @@ export class AssignmentService {
   status() {
     const assignments =
       this.review?.assignments.map((assignment) => ({
-        ...this.runner?.status(assignment.assignmentId),
+        ...this.runner?.status(assignment.assignmentId, assignment),
         assignmentId: assignment.assignmentId,
         taskId: assignment.taskId,
         taskRevision: assignment.taskRevision,
@@ -260,6 +271,7 @@ export class AssignmentService {
     this.phase = "running";
     this.hold = null;
     this.failure = null;
+    let intakeHold: Hold | undefined;
     try {
       if (!this.options.admission()) {
         this.phase = "paused";
@@ -267,8 +279,12 @@ export class AssignmentService {
       }
       const response = await client.execute({ kind: "review" }, signal);
       if (!response.ok) throw Error("Native assignment review unavailable");
-      const { review } = z
-        .strictObject({ review: assignmentServiceReview })
+      const { review, noteApprovalRequired, acceptance } = z
+        .strictObject({
+          review: assignmentServiceReview,
+          acceptance: noteAcceptanceScope.optional(),
+          noteApprovalRequired: z.literal(true).optional(),
+        })
         .parse(await response.json());
       const at = (this.options.now ?? Date.now)();
       if (
@@ -277,6 +293,12 @@ export class AssignmentService {
         review.expiresAt - review.approvedAt > 900000
       )
         throw Error("Native assignment review expired");
+      if (
+        acceptance &&
+        (!noteApprovalRequired ||
+          review.assignments[0]?.principal !== acceptance.principal)
+      )
+        throw Error("Acceptance scope mismatch");
       this.review = review;
       if (!review.validator) {
         this.phase = "held";
@@ -285,8 +307,14 @@ export class AssignmentService {
       }
       for (const assignment of review.assignments) {
         const id = assignment.assignmentId;
-        if (runner.status(id)?.phase === "completed") continue;
-        if (runner.status(id)?.phase === "completed-unvalidated") {
+        const stored = runner.status(id, assignment);
+        if (stored?.phase === "scope-mismatch") {
+          this.phase = "held";
+          this.hold = "source-or-authority";
+          continue;
+        }
+        if (stored?.phase === "completed") continue;
+        if (stored?.phase === "completed-unvalidated") {
           this.phase = "held";
           this.hold = "validation-required";
           continue;
@@ -299,20 +327,201 @@ export class AssignmentService {
         if (row?.terminal) {
           this.phase = "held";
           this.hold =
-            runner.status(id)?.phase === "inference-unconfirmed"
+            stored?.phase === "inference-unconfirmed"
               ? "inference-unconfirmed"
               : "source-or-authority";
           continue;
         }
-        if ((row?.attempts ?? 0) >= 3) {
-          this.phase = "held";
-          this.hold = "attempt-budget";
-          continue;
+        const hasReservations = hasNoteTable(db, "note_approval_reservations");
+        const hasBoundary = hasNoteTable(db, "note_intake_boundary");
+        const previous = hasReservations
+          ? (db
+              .prepare(
+                "SELECT review_digest FROM note_approval_reservations WHERE id=?",
+              )
+              .get(id) as { review_digest: string } | undefined)
+          : undefined;
+        // A partial/older journal must not be rebuilt from a new review,
+        // nor can its historical receipt become authority for generic work.
+        if (
+          (!hasReservations && hasBoundary) ||
+          (!previous &&
+            hasNoteTable(db, "native_note_acceptance") &&
+            db
+              .prepare("SELECT 1 FROM native_note_acceptance WHERE operation=?")
+              .get(id))
+        )
+          throw Error("Incomplete native note journal");
+        let intakeValidUntil: number | undefined;
+        if (noteApprovalRequired || previous) {
+          const pin = digest(review);
+          if (
+            !noteApprovalRequired ||
+            review.assignments.length !== 1 ||
+            review.completeTask !== false ||
+            !review.validator
+          )
+            throw Error("Exact note-only admission required");
+          if (previous) {
+            const recoverable = [
+              "completion-reconciliation",
+              "crm-result-reconciliation",
+              "crm-result-confirmed",
+              "central-completed",
+            ].includes(stored?.phase ?? "");
+            // Old reservations have no boundary evidence and must not be
+            // interpreted as proof that no request could have been sent.
+            if (
+              !stored &&
+              previous.review_digest === pin &&
+              row?.attempts === 1
+            ) {
+              checkNoteRecovery(db, acceptance, id, pin);
+              const boundary = hasBoundary
+                ? (db
+                    .prepare(
+                      "SELECT state FROM note_intake_boundary WHERE id=?",
+                    )
+                    .get(id) as { state: string } | undefined)
+                : undefined;
+              this.phase = "held";
+              this.hold =
+                boundary?.state === "reserved"
+                  ? "note-intake-reserved"
+                  : "note-intake-unconfirmed";
+              return;
+            }
+            // Only the runner's original-operation GET completion reconciliation
+            // can follow a consumed handoff. Never re-enter inference or write.
+            if (
+              previous.review_digest !== pin ||
+              !recoverable ||
+              row?.attempts !== 1
+            )
+              throw Error("Consumed note approval");
+            checkNoteRecovery(db, acceptance, id, pin);
+            const recovery = db
+              .prepare(
+                "UPDATE note_approval_reservations SET recovery_reserved=1 WHERE id=? AND review_digest=? AND recovery_reserved=0",
+              )
+              .run(id, pin);
+            if (recovery.changes !== 1)
+              throw Error("Note receipt recovery already reserved");
+          } else {
+            if (row || stored)
+              throw Error("Original note operation already exists");
+            if (
+              acceptance &&
+              (!hasReservations ||
+                !hasBoundary ||
+                !hasNoteTable(db, "native_note_acceptance"))
+            )
+              throw Error("Note journal requires explicit preparation");
+            const response = await client.execute(
+              { kind: "note-approval", epoch: review.epoch, assignmentId: id },
+              signal,
+            );
+            if (!response.ok) throw Error("Note approval unavailable");
+            const proof = z
+              .strictObject({
+                assignmentId: z.uuid(),
+                reviewDigest: z.string(),
+                acceptance: noteAcceptanceMetadata.optional(),
+                validUntil: z.int(),
+              })
+              .parse(await response.json());
+            db.transaction(() => {
+              signal.throwIfAborted();
+              const admitted = this.options.admission();
+              const t = (this.options.now ?? Date.now)();
+              if (
+                this.stopping ||
+                this.paused() ||
+                !admitted ||
+                proof.assignmentId !== id ||
+                proof.reviewDigest !== pin ||
+                t < review.approvedAt ||
+                proof.validUntil <= t ||
+                proof.validUntil > review.expiresAt
+              )
+                throw Error("Stale note approval");
+              const meta = proof.acceptance;
+              if (
+                !!acceptance !== !!meta ||
+                (meta &&
+                  (meta.originalOperationId !== id ||
+                    meta.nativeEpoch !== review.epoch ||
+                    meta.validUntil !== proof.validUntil))
+              )
+                throw Error("Native receipt scope mismatch");
+              const preparedReservations = hasNoteTable(
+                db,
+                "note_approval_reservations",
+              );
+              const preparedBoundary = hasNoteTable(db, "note_intake_boundary");
+              if (!preparedReservations || !preparedBoundary) {
+                // Historical journals are never migrated implicitly. The
+                // no-acceptance path is only for isolated broker fixtures;
+                // the native launcher requires its explicit custody pin.
+                if (
+                  acceptance ||
+                  preparedReservations ||
+                  preparedBoundary ||
+                  hasNoteTable(db, "native_note_acceptance")
+                )
+                  throw Error("Note journal requires explicit preparation");
+                createNoteReservationTables(db);
+              }
+              if (acceptance && meta)
+                recordNoteAcceptance(db, acceptance, meta, t, pin);
+              db.prepare(
+                "INSERT INTO note_approval_reservations(id,review_digest) VALUES(?,?)",
+              ).run(id, pin);
+              db.prepare("INSERT INTO assignment_service VALUES(?,1,0)").run(
+                id,
+              );
+              db.prepare(
+                "INSERT INTO note_intake_boundary VALUES(?, 'reserved')",
+              ).run(id);
+            }).immediate();
+            intakeValidUntil = proof.validUntil;
+          }
+        } else {
+          if ((row?.attempts ?? 0) >= 3) {
+            this.phase = "held";
+            this.hold = "attempt-budget";
+            continue;
+          }
+          db.prepare(
+            "INSERT INTO assignment_service VALUES(?,1,0) ON CONFLICT(id) DO UPDATE SET attempts=attempts+1",
+          ).run(id);
         }
-        db.prepare(
-          "INSERT INTO assignment_service VALUES(?,1,0) ON CONFLICT(id) DO UPDATE SET attempts=attempts+1",
-        ).run(id);
-        if (!runner.status(id)?.runId) {
+        if (!stored?.runId) {
+          if (previous)
+            throw Error("Receipt-only recovery requires original run");
+          if (intakeValidUntil !== undefined) {
+            intakeHold = "note-intake-reserved";
+            db.transaction(() => {
+              signal.throwIfAborted();
+              if (
+                this.stopping ||
+                this.paused() ||
+                !this.options.admission() ||
+                (this.options.now ?? Date.now)() >= intakeValidUntil
+              )
+                throw Error("Original note intake approval no longer current");
+              // Commit before sending anything to the native broker. Even a
+              // crash before transport starts is now treated as uncertain.
+              const marked = db
+                .prepare(
+                  "UPDATE note_intake_boundary SET state='may-have-forwarded' WHERE id=? AND state='reserved'",
+                )
+                .run(id);
+              if (marked.changes !== 1)
+                throw Error("Note intake boundary unavailable");
+            }).immediate();
+            intakeHold = "note-intake-unconfirmed";
+          }
           const intake = await client.execute(
             {
               kind: "assignment",
@@ -325,9 +534,10 @@ export class AssignmentService {
           z.object({ runId: z.uuid(), replayed: z.boolean().optional() }).parse(
             await intake.json(),
           );
+          intakeHold = undefined;
         }
         this.currentAssignment = id;
-        const result = await runner.run(assignment, signal);
+        const result = await runner.run(assignment, signal, !!previous);
         if (result.state === "held") {
           db.prepare("UPDATE assignment_service SET terminal=1 WHERE id=?").run(
             id,
@@ -337,7 +547,8 @@ export class AssignmentService {
             result.reason === "validation-required" ||
             result.reason === "legacy-completion-unvalidated"
               ? "validation-required"
-              : result.reason === "completion-unconfirmed" ||
+              : result.reason === "crm-receipt-confirmed" ||
+                  result.reason === "completion-unconfirmed" ||
                   result.reason === "source-finalization-unconfirmed" ||
                   result.reason === "source-finalization-approval-unavailable"
                 ? result.reason
@@ -367,11 +578,12 @@ export class AssignmentService {
         this.runner?.status(this.currentAssignment)?.block?.reason ===
           "validation-rejected"
           ? "validation-rejected"
-          : error instanceof ModelError && error.code === "MODEL_CHANGED"
-            ? "model-changed"
-            : error instanceof ModelError && error.code === "INVALID_OUTPUT"
-              ? "invalid-model-result"
-              : "source-or-authority";
+          : (intakeHold ??
+            (error instanceof ModelError && error.code === "MODEL_CHANGED"
+              ? "model-changed"
+              : error instanceof ModelError && error.code === "INVALID_OUTPUT"
+                ? "invalid-model-result"
+                : "source-or-authority"));
     }
   }
   async close() {
