@@ -37,6 +37,8 @@ import {
 import {
   assignmentServiceReview,
   launchAssignmentServiceBroker,
+  nativeAssignmentServiceClient,
+  type NoteApprovalProvider,
 } from "../../modules/task-sync/assignment-service-native.js";
 import {
   nativeAssignmentGateway,
@@ -141,19 +143,68 @@ function protectedBytes(path: string, max = 128000) {
     throw Error("Native assignment file changed during read");
   return bytes;
 }
-/** Real launcher assembly. No configuration means no vault read, sockets, budget
- * DB or model action. Files pin reviewed admission; Roles/source services still
- * decide each protected action. No enrollment, activation, key creation or
- * credential substitution path exists here. */
+type AssignmentNetwork = {
+  resolve?: ConstructorParameters<typeof AssignmentAttestationHTTPS>[1];
+  send?: ConstructorParameters<typeof AssignmentAttestationHTTPS>[2];
+};
+type UnlockAssignmentVault = (profile: string) => Promise<Vault>;
+type ConfinedNoteHost = Readonly<{
+  reviewedConfigurationSha256: string;
+  provider: NoteApprovalProvider;
+}>;
+
+/** Normal launcher. It cannot admit the one-task note pilot. */
 export async function launchAssignments(
   directory: string,
-  unlock: (profile: string) => Promise<Vault>,
+  unlock: UnlockAssignmentVault,
   now = Date.now,
-  network: {
-    resolve?: ConstructorParameters<typeof AssignmentAttestationHTTPS>[1];
-    send?: ConstructorParameters<typeof AssignmentAttestationHTTPS>[2];
-  } = {},
-  noteApprovalProvider?: import("../../modules/task-sync/assignment-service-native.js").NoteApprovalProvider,
+  network: AssignmentNetwork = {},
+) {
+  return launchAssignmentBroker(directory, unlock, now, network);
+}
+
+/** Private opt-in for a reviewed confined host. This starts only the exact note
+ * broker, not a worker or daemon, and never starts the ordinary companion.
+ * The reviewed config hash is an integrity pin, not a Roles authorization.
+ * No CLI, environment-variable bridge or production transport is provided. */
+export async function launchConfinedNoteAssignments(
+  directory: string,
+  unlock: UnlockAssignmentVault,
+  host: ConfinedNoteHost,
+  now = Date.now,
+  network: AssignmentNetwork = {},
+) {
+  if (
+    !hex.safeParse(host?.reviewedConfigurationSha256).success ||
+    !host?.provider ||
+    ![host.provider.offer, host.provider.publish, host.provider.inspect].every(
+      (port) => typeof port === "function",
+    )
+  )
+    return null;
+  const broker = await launchAssignmentBroker(directory, unlock, now, network, {
+    reviewedConfigurationSha256: host.reviewedConfigurationSha256,
+    provider: host.provider,
+  });
+  if (!broker) return null;
+  const client = nativeAssignmentServiceClient(broker.environment);
+  if (!client || !broker.readNativeAcceptance) {
+    await broker.close();
+    return null;
+  }
+  return {
+    client,
+    readNativeAcceptance: broker.readNativeAcceptance,
+    close: broker.close,
+  };
+}
+
+async function launchAssignmentBroker(
+  directory: string,
+  unlock: UnlockAssignmentVault,
+  now: () => number,
+  network: AssignmentNetwork,
+  confined?: ConfinedNoteHost,
 ) {
   if (!isAbsolute(directory))
     throw Error("Absolute native assignment directory required");
@@ -169,27 +220,24 @@ export async function launchAssignments(
   const config = assignmentLaunchConfiguration.parse(
     JSON.parse(bytes.toString("utf8")),
   );
+  const pin = hash(bytes);
   if (config.nativeNoteAcceptance && !config.requireCommittedNoteApproval)
     throw Error("Native acceptance requires committed approval");
-  if (config.requireCommittedNoteApproval) {
-    // Ordinary bootstrap does not have the authenticated private capability.
-    // Hold before reading approval evidence, opening a vault/DB or listening.
+  if (confined) {
     if (
-      !noteApprovalProvider ||
+      pin !== confined.reviewedConfigurationSha256 ||
+      config.requireCommittedNoteApproval !== true ||
       !config.nativeNoteAcceptance ||
       config.review.assignments.length !== 1 ||
       config.review.completeTask !== false ||
-      !config.review.validator ||
-      ![
-        noteApprovalProvider.offer,
-        noteApprovalProvider.publish,
-        noteApprovalProvider.inspect,
-      ].every((port) => typeof port === "function")
+      !config.review.validator
     )
       return null;
+  } else if (config.requireCommittedNoteApproval) {
+    // Normal startup cannot admit a pilot, even with reviewed config present.
+    return null;
   }
-  const pin = hash(bytes),
-    proofBytes = protectedBytes(evidencePath),
+  const proofBytes = protectedBytes(evidencePath),
     proof = costEvidence.parse(JSON.parse(proofBytes.toString("utf8")));
   const review = config.review,
     r = config.activation.receipt;
@@ -536,7 +584,7 @@ export async function launchAssignments(
     const broker = await launchAssignmentServiceBroker({
       noteApproval: config.requireCommittedNoteApproval
         ? {
-            provider: noteApprovalProvider,
+            provider: confined?.provider,
             acceptance,
           }
         : undefined,
