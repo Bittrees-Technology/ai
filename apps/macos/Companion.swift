@@ -571,6 +571,53 @@ final class Companion: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
 @main
 struct CompanionMain {
     static func main() {
+        // This must precede NSApplication, the delegate, recovery and all helpers.
+        // A preflight is a separate, terminating invocation, never a paused worker.
+        let arguments = CommandLine.arguments.dropFirst()
+        if arguments.contains(where: {
+            let option = $0.lowercased()
+            return option.hasPrefix("--pilot") || (option.hasPrefix("-") && option.contains("preflight"))
+        }) {
+            guard arguments.elementsEqual(["--pilot-preflight"]) else {
+                print("Invalid pilot inspection arguments. No worker started.")
+                exit(64)
+            }
+            inspectPilot()
+            return
+        }
+        startNormally()
+    }
+
+    private static func inspectPilot() {
+        // Only public package metadata. Do not query the profile, keychain or a service.
+        var source = "unavailable"
+        if let root = Bundle.main.resourceURL,
+           Bundle.main.bundleURL.pathExtension == "app" {
+            let file = root.appendingPathComponent("build-info.json")
+            if let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+               values.isRegularFile == true, values.isSymbolicLink == false,
+               let size = values.fileSize, size <= 16384,
+               let bytes = try? Data(contentsOf: file),
+               let info = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+               let commit = info["sourceCommit"] as? String, commit.utf8.count == 40,
+               commit.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
+                source = commit
+            }
+        }
+        print("""
+        Bittrees AI — inspection only
+        Package source (unverified) · \(source)
+        HOLD · No worker started. Existing processes are outside this inspection.
+        No vault, queue, enrollment or permission was inspected.
+        Owner review required before a separate launch
+        • One agent and device, current Roles authority and runtime limits
+        • One exact task and workflow revision, expected CRM note and readback
+        • No status change or successor. Confirm unrelated jobs cannot start.
+        This check neither approves nor starts the pilot.
+        """)
+    }
+
+    private static func startNormally() {
         let app = NSApplication.shared
         let delegate = Companion()
         app.delegate = delegate
