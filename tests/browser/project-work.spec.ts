@@ -297,7 +297,7 @@ test("automatic CRM task work is explicitly enabled and shows waiting and saved 
 test("another approved project can be watched while the first is working", async ({
   page,
 }) => {
-  let submitted: any;
+  let watchPosts = 0;
   let automatic: any = {
     enabled: true,
     jobId: "first-job",
@@ -308,8 +308,13 @@ test("another approved project can be watched while the first is working", async
     ],
   };
   await page.route("**/v1/crm-projects**", async (route) => {
-    if (route.request().url().endsWith("/automatic")) {
-      submitted = route.request().postDataJSON();
+    const request = route.request();
+    if (
+      request.method() === "POST" &&
+      new URL(request.url()).pathname === "/v1/crm-projects/automatic"
+    ) {
+      watchPosts++;
+      const submitted = request.postDataJSON();
       automatic.projects.push({
         jobId: "second-job",
         projectId: submitted.projectId,
@@ -344,13 +349,27 @@ test("another approved project can be watched while the first is working", async
   await page.getByLabel("Project", { exact: true }).selectOption("second");
   await page.getByLabel("Local model profile").selectOption("local-test");
   page.once("dialog", (d) => d.accept());
-  await page.getByRole("button", { name: "Watch this project too" }).click();
-  expect(submitted).toMatchObject({
+  const [response] = await Promise.all([
+    page.waitForResponse(
+      (candidate) =>
+        candidate.request().method() === "POST" &&
+        candidate.url() === new URL("/v1/crm-projects/automatic", page.url()).href,
+    ),
+    page.getByRole("button", { name: "Watch this project too" }).click(),
+  ]);
+  expect(response.ok()).toBe(true);
+  expect(response.request().postDataJSON()).toMatchObject({
     enabled: true,
     additional: true,
     projectId: "second",
+    profileId: "local-test",
     confirmed: true,
   });
+  const result = await response.json();
+  expect(result.automatic.projects).toEqual([
+    { jobId: "first-job", projectId: "first", profileId: "local-test" },
+    { jobId: "second-job", projectId: "second", profileId: "local-test" },
+  ]);
   await expect(
     page.getByText("Watching: Investor research, Supplier research"),
   ).toBeVisible();
@@ -358,4 +377,5 @@ test("another approved project can be watched while the first is working", async
     page.getByRole("button", { name: "Watch this project too" }),
   ).toBeDisabled();
   expect(automatic.jobId).toBe("first-job");
+  expect(watchPosts).toBe(1);
 });
