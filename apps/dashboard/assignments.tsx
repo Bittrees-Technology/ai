@@ -14,6 +14,10 @@ const holdReasons: Record<string, string> = {
   "model-changed": "The local model no longer matches the approved version.",
   "source-or-authority":
     "Current source access or permission could not be confirmed.",
+  "note-intake-reserved":
+    "The original attempt was reserved but not sent. It needs fresh authorization before it can continue.",
+  "note-intake-unconfirmed":
+    "The original intake may have been sent. No new attempt will start until it is reconciled.",
   "attempt-budget": "The allowed attempts have been used.",
   "inference-unconfirmed":
     "The model result is unconfirmed. Another model call is blocked.",

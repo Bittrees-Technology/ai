@@ -1,4 +1,8 @@
 import {
+  noteAcceptanceScope,
+  nativeAcceptanceReader,
+} from "../../modules/task-sync/note-acceptance.js";
+import {
   readFileSync,
   lstatSync,
   realpathSync,
@@ -57,6 +61,10 @@ export const assignmentLaunchConfiguration = z.strictObject({
   version: z.literal(1),
   confirmed: z.literal(true),
   sourceAccessApproved: z.literal(true),
+  nativeNoteAcceptance: noteAcceptanceScope
+    .pick({ journalId: true, pinDigest: true })
+    .optional(),
+  requireCommittedNoteApproval: z.literal(true).optional(),
   review: assignmentServiceReview,
   criteria: exactOutcomeCriteria,
   centralStateDigest: hex,
@@ -145,6 +153,7 @@ export async function launchAssignments(
     resolve?: ConstructorParameters<typeof AssignmentAttestationHTTPS>[1];
     send?: ConstructorParameters<typeof AssignmentAttestationHTTPS>[2];
   } = {},
+  noteApprovalProvider?: import("../../modules/task-sync/assignment-service-native.js").NoteApprovalProvider,
 ) {
   if (!isAbsolute(directory))
     throw Error("Absolute native assignment directory required");
@@ -158,9 +167,28 @@ export async function launchAssignments(
     throw e;
   }
   const config = assignmentLaunchConfiguration.parse(
-      JSON.parse(bytes.toString("utf8")),
-    ),
-    pin = hash(bytes),
+    JSON.parse(bytes.toString("utf8")),
+  );
+  if (config.nativeNoteAcceptance && !config.requireCommittedNoteApproval)
+    throw Error("Native acceptance requires committed approval");
+  if (config.requireCommittedNoteApproval) {
+    // Ordinary bootstrap does not have the authenticated private capability.
+    // Hold before reading approval evidence, opening a vault/DB or listening.
+    if (
+      !noteApprovalProvider ||
+      !config.nativeNoteAcceptance ||
+      config.review.assignments.length !== 1 ||
+      config.review.completeTask !== false ||
+      !config.review.validator ||
+      ![
+        noteApprovalProvider.offer,
+        noteApprovalProvider.publish,
+        noteApprovalProvider.inspect,
+      ].every((port) => typeof port === "function")
+    )
+      return null;
+  }
+  const pin = hash(bytes),
     proofBytes = protectedBytes(evidencePath),
     proof = costEvidence.parse(JSON.parse(proofBytes.toString("utf8")));
   const review = config.review,
@@ -474,7 +502,44 @@ export async function launchAssignments(
       void work.finally(() => pending.delete(work)).catch(() => {});
       return work;
     };
+    const acceptance = config.nativeNoteAcceptance
+      ? {
+          ...config.nativeNoteAcceptance,
+          principal: identity.principal,
+          runtimeLeaseId: identity.leaseId,
+        }
+      : undefined;
+    const readNativeAcceptance = acceptance
+      ? nativeAcceptanceReader(
+          join(directory, "assignment-service.db"),
+          () => {
+            if (stop.signal.aborted) return null;
+            const approved = current();
+            if (
+              approved.assignments.length !== 1 ||
+              approved.completeTask !== false ||
+              !approved.validator
+            )
+              return null;
+            return {
+              ...acceptance,
+              originalOperationId: approved.assignments[0]!.assignmentId,
+              nativeEpoch: approved.epoch,
+              reviewDigest: digest(approved),
+              approvedAt: approved.approvedAt,
+              expiresAt: approved.expiresAt,
+            };
+          },
+          now,
+        )
+      : undefined;
     const broker = await launchAssignmentServiceBroker({
+      noteApproval: config.requireCommittedNoteApproval
+        ? {
+            provider: noteApprovalProvider,
+            acceptance,
+          }
+        : undefined,
       current,
       now,
       authorize: async (_review, binding, signal, phase) => {
@@ -605,6 +670,7 @@ export async function launchAssignments(
     });
     return {
       environment: broker.environment,
+      ...(readNativeAcceptance ? { readNativeAcceptance } : {}),
       close: async () => {
         stop.abort();
         try {

@@ -120,7 +120,7 @@ export class AssignmentRunner {
     if (this.active) throw Error("Assignment run is active");
     this.db.close();
   }
-  status(raw: unknown) {
+  status(raw: unknown, expected?: TaskAssignment) {
     const id = z.uuid().parse(raw);
     const row = this.db
       .prepare("SELECT record FROM assignments WHERE id=?")
@@ -130,6 +130,24 @@ export class AssignmentRunner {
       row.record,
       "task-assignment:" + id,
     );
+    if (expected && digest(expected) !== digest(state.assignment))
+      return {
+        assignmentId: id,
+        taskId: expected.taskId,
+        taskRevision: expected.taskRevision,
+        workflowId: expected.workflowId,
+        workflowRevision: expected.workflowRevision,
+        runId: null,
+        centralCompleted: false,
+        sourceFinalizationRequired: false,
+        sourceFinalized: false,
+        completionAttempts: 0,
+        finalizationAttempts: 0,
+        lastReceiptId: null,
+        phase: "scope-mismatch",
+        validation: null,
+        block: null,
+      };
     let phase = "awaiting-claim";
     if (state.completed)
       phase = state.validation ? "completed" : "completed-unvalidated";
@@ -188,7 +206,7 @@ export class AssignmentRunner {
       block: state.block ?? null,
     };
   }
-  async run(raw: unknown, parent: AbortSignal) {
+  async run(raw: unknown, parent: AbortSignal, receiptOnly = false) {
     if (this.active) throw Error("Assignment runner is busy");
     const assignment = assignmentSchema.parse(raw);
     const id = assignment.assignmentId;
@@ -212,6 +230,7 @@ export class AssignmentRunner {
           previous = row.record;
           return this.vault.open<RecordState>(row.record, aad);
         }
+        if (receiptOnly) throw Error("Missing original receipt journal");
         const record: RecordState = {
           assignment,
           claimId: randomUUID(),
@@ -462,6 +481,32 @@ export class AssignmentRunner {
     try {
       // Recovery never reads changed task inputs, invokes a validator/model again,
       // or repeats a mutation. The current source/central services verify receipts.
+      if (receiptOnly && state.completeTask)
+        throw Error("Note-only recovery required");
+      if (receiptOnly && !state.completeStarted && !state.centralCompleted) {
+        const v = assignmentValidationReceipt.parse(state.validation);
+        if (
+          !state.writeStarted ||
+          !state.claim ||
+          !state.result ||
+          state.completeTask ||
+          v.validatorId !== pin.id ||
+          v.validatorRevision !== pin.revision ||
+          v.assignmentDigest !== digest(assignment) ||
+          v.crmOperationId !== state.writeId ||
+          v.resultDigest !== digest(state.result)
+        )
+          throw Error("Missing original CRM write evidence");
+        const url =
+          "https://crm.bittrees.org/api/automation/tasks/" +
+          assignment.taskId +
+          "/results/" +
+          state.writeId;
+        confirm(await rest("read-receipt", url, "GET"), state.writeId);
+        state.written = true;
+        save(state);
+        return { state: "held", reason: "crm-receipt-confirmed" } as const;
+      }
       if (state.completeStarted || state.centralCompleted) {
         const v = assignmentValidationReceipt.parse(state.validation);
         if (

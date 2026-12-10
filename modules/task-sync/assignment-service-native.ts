@@ -1,3 +1,4 @@
+import { type AcceptanceScope } from "./note-acceptance.js";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { ProtectedLoopbackBroker } from "./enrollment-broker.js";
@@ -70,6 +71,11 @@ const binding = z.strictObject({
 });
 export const assignmentServiceOperation = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("review") }),
+  z.strictObject({
+    kind: z.literal("note-approval"),
+    epoch: z.uuid(),
+    assignmentId: z.uuid(),
+  }),
   z.strictObject({ kind: z.literal("authorize"), epoch: z.uuid(), binding }),
   z.strictObject({
     kind: z.literal("model-admit"),
@@ -108,7 +114,17 @@ const protocol = {
 
 /** Construct only from current native owner/source/cost admission. No identity,
  * credential, authority or route is discovered from caller/model configuration. */
-export async function launchAssignmentServiceBroker(options: {
+// These callbacks are bound to an authenticated private actor by the host.
+export type NoteApprovalProvider = {
+  offer(id: string, signal: AbortSignal): Promise<unknown>;
+  publish(id: string, ticket: string, signal: AbortSignal): Promise<unknown>;
+  inspect(id: string, signal: AbortSignal): Promise<unknown>;
+};
+export type AssignmentBrokerOptions = {
+  noteApproval?: {
+    provider?: NoteApprovalProvider;
+    acceptance?: AcceptanceScope;
+  };
   current: () => unknown | null;
   authorize: (
     review: z.infer<typeof assignmentServiceReview>,
@@ -126,9 +142,11 @@ export async function launchAssignmentServiceBroker(options: {
     signal: AbortSignal,
   ) => Promise<Response>;
   now?: () => number;
-}) {
+};
+export function assignmentSession(options: AssignmentBrokerOptions) {
   const now = options.now ?? Date.now;
-  const token = randomBytes(32).toString("hex");
+  let publishedPin: string | undefined;
+  let claimDeadline = 0;
   const validations = new Map<
     string,
     {
@@ -137,7 +155,7 @@ export async function launchAssignmentServiceBroker(options: {
       receipt: ReturnType<typeof checkAssignmentValidation>;
     }
   >();
-  const session = {
+  return {
     async execute(
       operation: z.infer<typeof assignmentServiceOperation>,
       signal: AbortSignal,
@@ -160,7 +178,124 @@ export async function launchAssignmentServiceBroker(options: {
         if (digest(current()) !== pin)
           throw Error("Native assignment review changed");
       };
-      if (operation.kind === "review") return { status: 200, body: { review } };
+      if (operation.kind === "review")
+        return {
+          status: 200,
+          body: options.noteApproval
+            ? {
+                review,
+                noteApprovalRequired: true,
+                ...(options.noteApproval.acceptance
+                  ? { acceptance: options.noteApproval.acceptance }
+                  : {}),
+              }
+            : { review },
+        };
+      if (operation.kind === "note-approval") {
+        const id = operation.assignmentId,
+          provider = options.noteApproval?.provider;
+        const held: { status: number; body: Record<string, unknown> } = {
+          status: 409,
+          body: { error: "Committed note approval unavailable" },
+        };
+        if (
+          !provider ||
+          operation.epoch !== review.epoch ||
+          review.completeTask !== false ||
+          review.assignments.length !== 1 ||
+          review.assignments[0]?.assignmentId !== id
+        )
+          return held;
+        const offer = z
+          .strictObject({
+            state: z.literal("pending"),
+            handoff: z.strictObject({
+              assignmentId: z.uuid(),
+              ticket: z.uuid(),
+              expiresAt: z.int(),
+            }),
+          })
+          .safeParse(await provider.offer(id, signal));
+        recheck();
+        if (
+          !offer.success ||
+          offer.data.handoff.assignmentId !== id ||
+          offer.data.handoff.expiresAt <= now() ||
+          offer.data.handoff.expiresAt > review.expiresAt
+        )
+          return held;
+        const published = z
+          .strictObject({
+            state: z.literal("ready"),
+            validUntil: z.int(),
+            review: assignmentServiceReview,
+          })
+          .safeParse(
+            await provider.publish(id, offer.data.handoff.ticket, signal),
+          );
+        recheck();
+        if (
+          !published.success ||
+          digest(published.data.review) !== pin ||
+          published.data.validUntil > offer.data.handoff.expiresAt ||
+          published.data.validUntil <= now()
+        )
+          return held;
+        const live = z
+          .strictObject({ state: z.literal("eligible"), validUntil: z.int() })
+          .safeParse(await provider.inspect(id, signal));
+        recheck();
+        if (!live.success) return held;
+        const validUntil = Math.min(
+          live.data.validUntil,
+          published.data.validUntil,
+        );
+        const scope = options.noteApproval?.acceptance;
+        if (
+          validUntil <= now() ||
+          (scope &&
+            (scope.principal !== review.assignments[0]?.principal ||
+              validUntil !== offer.data.handoff.expiresAt))
+        )
+          return held;
+        const acceptance = scope
+          ? {
+              handoffId: offer.data.handoff.ticket,
+              originalOperationId: id,
+              nativeEpoch: review.epoch,
+              pinDigest: scope.pinDigest,
+              validUntil,
+            }
+          : undefined;
+        publishedPin = pin;
+        claimDeadline = validUntil;
+        return {
+          status: 200,
+          body: {
+            assignmentId: id,
+            reviewDigest: pin,
+            validUntil,
+            ...(acceptance ? { acceptance } : {}),
+          },
+        };
+      }
+      if (options.noteApproval) {
+        const receiptRead =
+          operation.kind === "assignment"
+            ? ["receipt", "completion"].includes(operation.input.kind)
+            : operation.kind === "authorize" &&
+              ["read-receipt", "read-completion"].includes(
+                operation.binding.action,
+              );
+        if (
+          !receiptRead &&
+          (publishedPin !== pin ||
+            (operation.kind === "assignment" &&
+              ["intake", "claim"].includes(operation.input.kind) &&
+              claimDeadline <= now()))
+        )
+          throw Error("Fresh native note publication required");
+      }
       if (operation.epoch !== review.epoch)
         throw Error("Native assignment epoch changed");
       const id =
@@ -388,6 +523,16 @@ export async function launchAssignmentServiceBroker(options: {
       });
     },
   };
+}
+export function launchAssignmentServiceBroker(
+  options: AssignmentBrokerOptions,
+) {
+  return listenAssignmentSession(assignmentSession(options));
+}
+export async function listenAssignmentSession(
+  session: ReturnType<typeof assignmentSession>,
+) {
+  const token = randomBytes(32).toString("hex");
   const broker = new ProtectedLoopbackBroker(token, () => session, protocol);
   try {
     const endpoint = await broker.listen();
