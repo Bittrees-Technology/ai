@@ -32,6 +32,16 @@ const input = z.strictObject({
   prompt: z.string().max(2000).default(""),
   vendorResearch: z.literal(true).optional(),
 });
+export const vendorHoldReleaseInput = z.strictObject({
+  confirm: z.literal(true),
+  runId: z.uuid(),
+  taskId: z.uuid(),
+  version: z.number().int().positive(),
+  resume: z.boolean().default(false),
+});
+export class VendorHoldConflict extends Error {
+  readonly code = "CONFLICT";
+}
 const vendorDigest = (raw: unknown) =>
   createHash("sha256")
     .update(JSON.stringify(vendorMetadata(raw)))
@@ -78,6 +88,7 @@ export class ProjectWork {
   private configurationEpoch = 0;
   private projectChoices: any = { projects: [] };
   private active?: { abort: AbortController; done: Promise<void> };
+  private releasingVendorHold = false;
   constructor(
     path: string,
     private vault: Vault,
@@ -343,7 +354,8 @@ export class ProjectWork {
       throw Error("Vendor research requires task work mode.");
     if (a.mode === "plan" && a.prompt.trim().length < 10)
       throw new Error("Describe the tasks to create.");
-    if (this.active) throw new Error("A project run is already active.");
+    if (this.active || this.releasingVendorHold)
+      throw new Error("A project run or vendor hold review is already active.");
     if (this.admission().reason !== "ready")
       throw new Error("Pause other local work before starting project tasks.");
     if (this.list().length >= 50)
@@ -386,6 +398,8 @@ export class ProjectWork {
     return { paused: true };
   }
   async resume(id: string) {
+    if (this.releasingVendorHold)
+      throw new VendorHoldConflict("A vendor hold review is already active.");
     if (this.active) throw new Error("A project run is already active.");
     const j = this.list().find((j) => j.id === id);
     if (!j || j.state === "complete") throw new Error("Run unavailable.");
@@ -417,6 +431,67 @@ export class ProjectWork {
       });
     this.active = { abort, done };
     return { id };
+  }
+  async releaseVendorHold(id: string, raw: unknown) {
+    z.uuid().parse(id);
+    const a = vendorHoldReleaseInput.parse(raw);
+    if (this.active || this.releasingVendorHold)
+      throw new VendorHoldConflict(
+        "Wait for active project work or review to stop.",
+      );
+    this.releasingVendorHold = true;
+    try {
+      const j = this.list().find((j) => j.id === id);
+      if (
+        j?.input?.vendorResearch !== true ||
+        j.claim?.runId !== a.runId ||
+        j.claim?.taskId !== a.taskId ||
+        j.claim?.version !== a.version ||
+        !j.vendorIssues?.some(
+          (issue: any) =>
+            issue.taskId === a.taskId && issue.version === a.version,
+        ) ||
+        j.pending?.length
+      )
+        throw new VendorHoldConflict("No matching reviewed vendor hold.");
+      let task;
+      try {
+        task = await this.findVendorTask(
+          j,
+          new AbortController().signal,
+          (task) => task.id === a.taskId,
+        );
+      } catch (error) {
+        if (error instanceof z.ZodError)
+          throw new VendorHoldConflict("Vendor task projection changed.");
+        throw error;
+      }
+      let digest;
+      try {
+        digest = task && vendorDigest(task.vendorResearch);
+      } catch {
+        throw new VendorHoldConflict("Vendor metadata changed.");
+      }
+      if (
+        !task ||
+        task.status !== "Open" ||
+        task.version !== a.version ||
+        task.organizationId !== task.vendorResearch.organizationId ||
+        digest !== j.claim.vendorDigest
+      )
+        throw new VendorHoldConflict("Vendor task moved or metadata changed.");
+      if (
+        JSON.stringify(this.list().find((current) => current.id === id)) !==
+        JSON.stringify(j)
+      )
+        throw new VendorHoldConflict("Local job changed during vendor review.");
+      delete j.claim;
+      this.save(j);
+    } finally {
+      this.releasingVendorHold = false;
+    }
+    if (a.resume) await this.resume(id);
+    return { id, released: true, resumed: a.resume };
   }
   private async call(j: any, name: string, args: any) {
     return this.connector.project(name, args, j.datasetId);
@@ -484,7 +559,11 @@ export class ProjectWork {
       throw new Error("Use a profile with at least 8192 context tokens.");
     return text.slice(0, budget);
   }
-  private async selectVendorTask(j: any, signal: AbortSignal) {
+  private async findVendorTask(
+    j: any,
+    signal: AbortSignal,
+    matches: (task: z.infer<typeof vendorPage>["tasks"][number]) => boolean,
+  ) {
     let afterId: string | null = null;
     while (true) {
       signal.throwIfAborted();
@@ -510,23 +589,26 @@ export class ProjectWork {
           : page.nextAfterId !== null
       )
         throw Error("Vendor task page has an invalid cursor.");
-      const selected = page.tasks.find((task) => {
-        const metadata = vendorMetadata(task.vendorResearch);
-        return (
-          task.status === "Open" &&
-          task.organizationId === metadata.organizationId &&
-          !(j.vendorCompleted || []).some(
-            (t: any) => t.id === task.id && t.version === task.version,
-          ) &&
-          !(j.vendorIssues || []).some(
-            (t: any) => t.taskId === task.id && t.version === task.version,
-          )
-        );
-      });
+      const selected = page.tasks.find(matches);
       if (selected) return selected;
       if (!page.truncated) return undefined;
       afterId = page.nextAfterId;
     }
+  }
+  private async selectVendorTask(j: any, signal: AbortSignal) {
+    return this.findVendorTask(j, signal, (task) => {
+      const metadata = vendorMetadata(task.vendorResearch);
+      return (
+        task.status === "Open" &&
+        task.organizationId === metadata.organizationId &&
+        !(j.vendorCompleted || []).some(
+          (t: any) => t.id === task.id && t.version === task.version,
+        ) &&
+        !(j.vendorIssues || []).some(
+          (t: any) => t.taskId === task.id && t.version === task.version,
+        )
+      );
+    });
   }
   private async run(j: any, signal: AbortSignal) {
     return this.taskTurn("CRM project work", signal, (queuedSignal) =>
