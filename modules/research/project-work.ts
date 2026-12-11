@@ -442,15 +442,23 @@ export class ProjectWork {
     this.releasingVendorHold = true;
     try {
       const j = this.list().find((j) => j.id === id);
+      // A source rate limit can fail the claim call before any evidence review
+      // or issue record exists. Only that transport stop may release without a
+      // recorded issue, and the task must still reread Open and unchanged.
+      const transportHold =
+        j?.error === "SOURCE_RATE_LIMITED" ||
+        j?.error === "CONNECTION_BUSY" ||
+        j?.error === "SOURCE_UNAVAILABLE";
+      const issued = j?.vendorIssues?.some(
+        (issue: any) =>
+          issue.taskId === a.taskId && issue.version === a.version,
+      );
       if (
         j?.input?.vendorResearch !== true ||
         j.claim?.runId !== a.runId ||
         j.claim?.taskId !== a.taskId ||
         j.claim?.version !== a.version ||
-        !j.vendorIssues?.some(
-          (issue: any) =>
-            issue.taskId === a.taskId && issue.version === a.version,
-        ) ||
+        (!issued && !transportHold) ||
         j.pending?.length
       )
         throw new VendorHoldConflict("No matching reviewed vendor hold.");
