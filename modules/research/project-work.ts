@@ -835,7 +835,7 @@ export class ProjectWork {
                     : "Vendor evidence unavailable",
                 checkedAt: new Date().toISOString(),
               },
-            ].slice(-50);
+            ].slice(-1000);
             this.save(j);
             // Hold the original claim. No new run ID, generic drafting or automatic retry.
             throw error;
