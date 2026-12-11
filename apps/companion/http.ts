@@ -1,7 +1,11 @@
 import { savedInvestorInput } from "../../modules/workflows/local-investor-review.js";
 import { checkForUpdates } from "./updates.js";
 import type { QualificationResearch } from "../../modules/research/qualification.js";
-import type { ProjectWork } from "../../modules/research/project-work.js";
+import {
+  type ProjectWork,
+  VendorHoldConflict,
+  vendorHoldReleaseInput,
+} from "../../modules/research/project-work.js";
 import type { InvestorResearch } from "../../modules/research/investors.js";
 import type { CrmDatasetConnector } from "../../modules/connectors/crm-dataset.js";
 import { memorySelectionSchema } from "../../modules/contracts/index.js";
@@ -872,6 +876,12 @@ export function localApi({
     app.post("/v1/crm-projects/resume", async (req, res) => {
       const a = z.strictObject({ id: z.uuid() }).parse(req.body);
       res.json(await projectWork.resume(a.id));
+    });
+    app.post("/v1/crm-projects/vendor/release", async (req, res) => {
+      const { id, ...input } = vendorHoldReleaseInput
+        .extend({ id: z.uuid() })
+        .parse(req.body);
+      res.json(await projectWork.releaseVendorHold(id, input));
     });
   }
   app.get("/v1/research/directory", (_req, res) =>
@@ -2451,7 +2461,8 @@ export function localApi({
     const code =
       err?.type === "entity.too.large"
         ? "PAYLOAD_TOO_LARGE"
-        : err instanceof CompanionRelayError ||
+        : err instanceof VendorHoldConflict ||
+            err instanceof CompanionRelayError ||
             err instanceof PrivatePeerCheckError ||
             err instanceof PrivateTaskError ||
             err instanceof PrivateResponseError ||

@@ -32,6 +32,14 @@ async function fixture(
     ordinaryOnly?: boolean;
     badCursor?: boolean;
     extraField?: boolean;
+    capacity?: boolean;
+    exercise?: (context: {
+      worker: ProjectWork;
+      task: any;
+      connector: any;
+      calls: { name: string; args: any }[];
+      wait: () => Promise<void>;
+    }) => Promise<void>;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "vendor-project-"));
@@ -212,6 +220,7 @@ async function fixture(
     }),
     generate: async () => {
       generations++;
+      if (options.capacity) throw Error("CAPACITY");
       return JSON.stringify({
         excerpts: [
           {
@@ -280,12 +289,15 @@ async function fixture(
       createError = error;
     }
     await wait();
+    await options.exercise?.({ worker, task, connector, calls, wait });
     if (options.resumeIssue) {
-      // Synthetic operator reconciliation: retain issue evidence, release the
-      // held local claim, then ensure the same failed version is not retried.
-      const job = (worker as any).list()[0];
-      delete job.claim;
-      (worker as any).save(job);
+      const job = worker.status()[0];
+      await worker.releaseVendorHold(job.id, {
+        confirm: true,
+        runId: job.claim.runId,
+        taskId: job.claim.taskId,
+        version: job.claim.version,
+      });
       await worker.resume(job.id);
       await wait();
     }
@@ -451,4 +463,276 @@ test("ordinary tasks, unexpected projection fields and invalid cursors fail clos
     assert.equal(f.notes, 0);
     assert.equal(f.status.state, "needs_attention");
   }
+});
+
+const releaseInput = (job: any) => ({
+  confirm: true,
+  runId: job.claim.runId,
+  taskId: job.claim.taskId,
+  version: job.claim.version,
+});
+const conflict = (error: any) => error.code === "CONFLICT";
+
+test("reviewed release clears only an expired claim and preserves Open task, issue, version and receipts", async () => {
+  for (const failure of [
+    { missing: true },
+    { invented: true },
+    { capacity: true },
+  ]) {
+    await fixture({
+      ...failure,
+      exercise: async ({ worker, task, calls }) => {
+        const j = (worker as any).list()[0];
+        j.claim.startedAt = Date.now() - 600000;
+        j.receipts.push({ tool: "previous-receipt", noteId: randomUUID() });
+        (worker as any).save(j);
+        const before = (worker as any).list()[0];
+        const originalTask = structuredClone(task);
+        const start = calls.length;
+        assert.deepEqual(
+          await worker.releaseVendorHold(j.id, releaseInput(j)),
+          {
+            id: j.id,
+            released: true,
+            resumed: false,
+          },
+        );
+        const after = (worker as any).list()[0];
+        const { claim, updatedAt, ...rest } = before;
+        const { updatedAt: savedAt, ...remaining } = after;
+        assert.deepEqual(remaining, rest);
+        assert.deepEqual(task, originalTask);
+        assert.equal(task.data.status, "Open");
+        assert.equal(task.version, 1);
+        assert.deepEqual(
+          calls.slice(start).map((c) => c.name),
+          ["tasks.vendor"],
+        );
+        assert.equal(worker.isRunning, false);
+        await assert.rejects(
+          worker.releaseVendorHold(j.id, releaseInput(j)),
+          conflict,
+        );
+      },
+    });
+  }
+});
+
+test("release refuses wrong claim identifiers, missing issue, non-vendor job and pending saves without remote writes", async () => {
+  await fixture({
+    missing: true,
+    exercise: async ({ worker, calls }) => {
+      const original = (worker as any).list()[0];
+      const start = calls.length;
+      for (const change of [
+        { runId: randomUUID() },
+        { taskId: randomUUID() },
+        { version: 2 },
+      ]) {
+        await assert.rejects(
+          worker.releaseVendorHold(original.id, {
+            ...releaseInput(original),
+            ...change,
+          }),
+          conflict,
+        );
+        assert.deepEqual((worker as any).list()[0], original);
+      }
+      for (const change of [
+        { vendorIssues: [] },
+        { vendorIssues: [{ taskId: original.claim.taskId, version: 2 }] },
+        { input: { ...original.input, vendorResearch: undefined } },
+        {
+          pending: [
+            { tool: "tasks.finish", args: { runId: original.claim.runId } },
+          ],
+        },
+      ]) {
+        const j = { ...original, ...change };
+        (worker as any).save(j);
+        const before = (worker as any).list()[0];
+        await assert.rejects(
+          worker.releaseVendorHold(j.id, releaseInput(original)),
+          conflict,
+        );
+        assert.deepEqual((worker as any).list()[0], before);
+      }
+      assert.equal(calls.length, start);
+    },
+  });
+});
+
+test("release rereads current task and refuses moved status, version, digest or missing task", async () => {
+  for (const change of [
+    "status",
+    "version",
+    "digest",
+    "missing",
+    "organization",
+  ]) {
+    await fixture({
+      missing: true,
+      exercise: async ({ worker, task, calls, connector }) => {
+        const j = (worker as any).list()[0];
+        if (change === "status") task.data.status = "Done";
+        if (change === "version") task.version++;
+        if (change === "homepage")
+          task.data.vendorResearch.homepage = "https://unapproved.example/";
+        if (change === "digest")
+          task.data.vendorResearch.productName = "Changed product";
+        if (change === "organization") task.data.organizationId = randomUUID();
+        if (change === "missing") {
+          const project = connector.project;
+          connector.project = async (...args: any[]) => {
+            const page = await project(...args);
+            return { ...page, tasks: [] };
+          };
+        }
+        const start = calls.length;
+        await assert.rejects(
+          worker.releaseVendorHold(j.id, releaseInput(j)),
+          conflict,
+        );
+        assert.deepEqual((worker as any).list()[0], j);
+        assert.deepEqual(
+          calls.slice(start).map((c) => c.name),
+          ["tasks.vendor"],
+        );
+      },
+    });
+  }
+});
+
+test("explicit release and resume continues to next task while skipping held version", async () => {
+  const options = {
+    missing: true,
+    twoVendors: true,
+    paged: true,
+    exercise: async ({ worker, wait, calls }: any) => {
+      const j = worker.status()[0];
+      options.missing = false;
+      assert.deepEqual(
+        await worker.releaseVendorHold(j.id, {
+          ...releaseInput(j),
+          resume: true,
+        }),
+        {
+          id: j.id,
+          released: true,
+          resumed: true,
+        },
+      );
+      await wait();
+      const after = worker.status()[0];
+      assert.deepEqual(after.vendorIssues, j.vendorIssues);
+      assert.equal(after.claim, undefined);
+      const claims = calls.filter((c: any) => c.name === "tasks.claim");
+      assert.deepEqual(
+        claims.map((c: any) => c.args.taskId),
+        [j.claim.taskId, "22222222-2222-4222-8222-222222222222"],
+      );
+      assert.equal(after.completed, 1);
+    },
+  };
+  const f = await fixture(options);
+  assert.equal(f.notes, 1);
+});
+
+test("release schema is strict and requires explicit confirmation", async () => {
+  await fixture({
+    missing: true,
+    exercise: async ({ worker, calls }) => {
+      const j = worker.status()[0];
+      const start = calls.length;
+      for (const change of [
+        { confirm: false },
+        { confirm: undefined },
+        { version: 0 },
+        { version: 1.5 },
+        { taskId: "bad" },
+        { runId: "bad" },
+        { resume: "true" },
+        { extra: true },
+      ]) {
+        await assert.rejects(
+          worker.releaseVendorHold(j.id, { ...releaseInput(j), ...change }),
+          { name: "ZodError" },
+        );
+      }
+      assert.equal(calls.length, start);
+    },
+  });
+});
+
+test("concurrent release and resume cannot race the read-only review", async () => {
+  await fixture({
+    missing: true,
+    exercise: async ({ worker, connector }) => {
+      const j = worker.status()[0];
+      const project = connector.project;
+      let unblock!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        unblock = resolve;
+      });
+      connector.project = async (...args: any[]) => {
+        await blocked;
+        return project(...args);
+      };
+      const release = worker.releaseVendorHold(j.id, releaseInput(j));
+      try {
+        await assert.rejects(
+          worker.releaseVendorHold(j.id, releaseInput(j)),
+          conflict,
+        );
+        await assert.rejects(worker.resume(j.id), conflict);
+      } finally {
+        unblock();
+      }
+      await release;
+    },
+  });
+});
+
+test("release refuses active work and preserves concurrent local job changes", async () => {
+  await fixture({
+    missing: true,
+    exercise: async ({ worker, connector, wait }) => {
+      const j = worker.status()[0];
+      const project = connector.project;
+      let unblock!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        unblock = resolve;
+      });
+      connector.project = async (...args: any[]) => {
+        await blocked;
+        return project(...args);
+      };
+      await worker.resume(j.id);
+      try {
+        await assert.rejects(
+          worker.releaseVendorHold(j.id, releaseInput(j)),
+          conflict,
+        );
+      } finally {
+        unblock();
+      }
+      await wait();
+      connector.project = async (...args: any[]) => {
+        const page = await project(...args);
+        const changed = (worker as any).list()[0];
+        changed.receipts.push({ tool: "concurrent-receipt" });
+        (worker as any).save(changed);
+        return page;
+      };
+      await assert.rejects(
+        worker.releaseVendorHold(j.id, releaseInput(j)),
+        conflict,
+      );
+      assert.equal(
+        worker.status()[0].receipts.at(-1).tool,
+        "concurrent-receipt",
+      );
+      assert.deepEqual(worker.status()[0].claim, j.claim);
+    },
+  });
 });

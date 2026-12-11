@@ -70,6 +70,30 @@ Every note starts with `AI draft; no vendor contact; stock/dealer/tax/warranty t
 
 A lost finish reply preserves the exact pending result/run ID across restart. Automatic vendor runs hold for review on source failure, including unavailable or rate-limited replies. Explicit reconciliation uses the original ID and relies on source idempotency. It does not regenerate the model result. This local result submission is not an independent Workflows completion or accepted work-item validation.
 
+## Reviewed hold release (Phase 1.13)
+
+Vendor research remains default-off. A failed evidence or CAPACITY check retains the original claim and issue; it does not automatically retry the held task.
+
+1. Let active project work stop (or pause it). Read authenticated `GET /v1/crm-projects/status` and review the job's `vendorIssues`, original `claim`, receipts and pending saves. A lost finish reply must be reconciled using its original operation, not released through this endpoint.
+2. Submit authenticated `POST /v1/crm-projects/vendor/release` with this strict JSON body. `id` is the local job ID; the other identifiers and version come from its original claim.
+
+```json
+{
+  "id": "job-uuid",
+  "confirm": true,
+  "runId": "original-claim-run-uuid",
+  "taskId": "held-task-uuid",
+  "version": 1,
+  "resume": false
+}
+```
+
+3. The worker requires an exact matching vendor claim and issue, with no pending result save. It rereads the task through read-only `tasks.vendor`, including pagination. The task must remain Open at the same version, category, organization and vendor metadata digest. A missing/moved task or mismatched hold returns HTTP 409 and retains the claim. Malformed input returns 400. Concurrent project work or release review is refused.
+4. A successful response is `{ "id": "job-uuid", "released": true, "resumed": false }`. Only the local claim is removed (and the local save timestamp refreshed). The issue, receipts, pending data and Open CRM task/version remain unchanged. No note, result, CRM mutation or source lease release is written.
+5. Resume later through `POST /v1/crm-projects/resume` with `{ "id": "job-uuid" }`, or explicitly pass `resume: true` in the release request. Omitted `resume` defaults to false. On resume, selection skips the held task/version because its issue remains, and can continue to the next eligible task. This never retries the held version. Normal work on other tasks still uses the existing claim/finish path. Release is saved before optional resume; if local admission prevents resume, inspect status and resume separately without repeating release.
+
+The reread is a current source observation, not a CRM transaction: a later external task change can occur after it. Release grants no task, project or transaction authority and does not activate a schedule.
+
 ## Validation
 
 `tests/vendor-review.test.ts` uses synthetic pages for the eight vendor families in the private inventory. It covers exact and invented quotes, missing product/price, specifications without a price, no shipping page, host/redirect/public-DNS denial, eight-page/byte/deadline limits and cancellation. `tests/vendor-project-work.test.ts` exercises the normal ProjectWork entry with synthetic CRM/model adapters, eligibility, default-off denial, substituted claims, held issues, duplicate tasks and lost-reply restart. Existing supplier and ordinary project work tests remain in the focused gate. Tests perform no production source requests or paid inference.
