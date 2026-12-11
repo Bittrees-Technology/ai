@@ -736,3 +736,37 @@ test("release refuses active work and preserves concurrent local job changes", a
     },
   });
 });
+
+test("a source rate-limit stop releases its local claim without an issue record", async () => {
+  await fixture({
+    missing: true,
+    exercise: async ({ worker }) => {
+      const j = (worker as any).list()[0];
+      (worker as any).save({ ...j, error: "SOURCE_RATE_LIMITED" });
+      const rateLimited = (worker as any).list()[0];
+      await assert.rejects(
+        worker.releaseVendorHold(rateLimited.id, {
+          ...releaseInput(rateLimited),
+          version: 2,
+        }),
+        conflict,
+      );
+      assert.deepEqual((worker as any).list()[0], rateLimited);
+      const result = await worker.releaseVendorHold(
+        rateLimited.id,
+        releaseInput(rateLimited),
+      );
+      assert.deepEqual(result, { id: rateLimited.id, released: true, resumed: false });
+      const released = (worker as any).list()[0];
+      assert.equal(released.claim, undefined);
+      assert.deepEqual(released.vendorIssues, rateLimited.vendorIssues);
+
+      // A non-transport hold still requires a reviewed issue.
+      (worker as any).save({ ...released, error: "Quote mismatch" });
+      await assert.rejects(
+        worker.releaseVendorHold(released.id, releaseInput(rateLimited)),
+        conflict,
+      );
+    },
+  });
+});
