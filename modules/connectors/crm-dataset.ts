@@ -97,6 +97,7 @@ export class CrmDatasetConnector {
       "projects.list",
       "project.read",
       "tasks.list",
+      "tasks.vendor",
     ].includes(name)
       ? "read"
       : "write";
@@ -187,6 +188,7 @@ export class CrmDatasetConnector {
         "project.read",
         "tasks.create",
         "tasks.list",
+        "tasks.vendor",
         "tasks.update",
         "tasks.claim",
         "tasks.finish",

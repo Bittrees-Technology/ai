@@ -277,8 +277,25 @@ test("automatic CRM worker completes real results, resumes watching after restar
         return { projects: [{ id: projectId, tasks: true }] };
       if (name === "project.read") return { records: [] };
       if (name === "tasks.list")
-        return { tasks: available ? [{ status: "Open" }] : [] };
+        return {
+          tasks: available
+            ? [
+                {
+                  id: projectId,
+                  version: 1,
+                  updatedAt: new Date().toISOString(),
+                  name: "Draft questions",
+                  description: "Draft only",
+                  mode: "AI draft",
+                  status: "Open",
+                  dueDate: "",
+                },
+              ]
+            : [],
+          truncated: false,
+        };
       if (name === "tasks.claim") {
+        assert.deepEqual(Object.keys(args).sort(), ["projectId", "runId"]);
         claims++;
         return {
           task: available

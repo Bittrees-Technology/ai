@@ -38,7 +38,9 @@ A source task must be Open, have category `AI review`, and carry `data.organizat
 
 ## Source prerequisite before activation
 
-The worker lists tasks, selects a valid task/version in the enabled project and journals its original run ID and metadata digest before claiming. It calls the existing typed connector with this proposed exact-selection extension.
+The vendor worker selects only through the read-only `tasks.vendor` tool with exactly `{projectId, limit: 50, afterId}`. It strictly parses the flat `{tasks, truncated, nextAfterId, checkedAt}` projection; each task contains `id`, `version`, `updatedAt`, `name`, `description`, `category`, `status`, `organizationId` and `vendorResearch`. No nested `data` is expected in this inventory. It pages in increasing ID order, rejects overlapping pages or invalid cursors, and skips completed or held task/version pairs. Legacy draft/review and supplier paths continue using their existing tools and claim arguments.
+
+The worker journals the selected task/version, original run ID and metadata digest before claiming through the existing typed connector with this exact-selection extension.
 
 ```json
 {
@@ -52,9 +54,9 @@ The worker lists tasks, selects a valid task/version in the enabled project and 
 }
 ```
 
-CRM main inspected during implementation accepts only `projectId` and `runId` for `tasks.claim` in `lib/project-automation.ts`. It needs to implement the additive `taskId`/`version` selector, atomically validate current project/task permission, category, Open status and exact task version, and return the selected task with its Open status and `vendorResearch` projection. An exact repeated run ID must return the original claim/finish receipt. Changed parameters under that ID must conflict. No vendor activation is supported until CRM supplies this contract. The AI never retries using the older unfiltered claim after a source rejects the selector.
+The authoritative vendor task contract v1 requires CRM to supply `tasks.vendor` and the additive `taskId`/`version` selector, atomically validate current project/task permission, category, Open status and exact task version, and return `claimed.task` with `id`, `version` and `data` (including status, category, organization and vendor metadata). The Phase 1.12b consumer alignment does not establish that these source additions are deployed. An exact repeated run ID must return the original claim/finish receipt. Changed parameters under that ID must conflict. No vendor activation is supported until CRM supplies this contract. The AI never retries using the older unfiltered claim after a source rejects the selector.
 
-After an exact claim, the AI checks returned task ID/version, Open status, category, organization and metadata digest before public retrieval. A valid draft is saved solely through `tasks.finish` with `projectId`, the original `runId` and `result`. Existing source authority, lease, result receipt and final work-item validation rules remain source responsibilities. The worker does not call task update, stock/price mutation or contact tools. A rejected or unsupported claim produces no public fetch or result.
+After an exact claim, the AI checks returned task ID/version and `claimed.task.data` Open status, category, organization and metadata digest before public retrieval. A valid draft is saved solely through `tasks.finish` with `projectId`, the original `runId` and `result`. Existing source authority, lease, result receipt and final work-item validation rules remain source responsibilities. The worker does not call task update, stock/price mutation or contact tools. A rejected or unsupported claim produces no public fetch or result.
 
 ## Retrieval and evidence
 

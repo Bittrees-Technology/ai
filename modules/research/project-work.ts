@@ -19,6 +19,7 @@ import { Ollama } from "../models/ollama.js";
 import { createHash } from "node:crypto";
 import {
   VendorReview,
+  vendorResearchSchema,
   vendorMetadata,
   vendorAnswerSchema,
   renderVendorReview,
@@ -35,6 +36,26 @@ const vendorDigest = (raw: unknown) =>
   createHash("sha256")
     .update(JSON.stringify(vendorMetadata(raw)))
     .digest("hex");
+const vendorPage = z.strictObject({
+  tasks: z
+    .array(
+      z.strictObject({
+        id: z.uuid(),
+        version: z.number().int().positive(),
+        updatedAt: z.iso.datetime(),
+        name: z.string(),
+        description: z.string(),
+        category: z.literal("AI review"),
+        status: z.string(),
+        organizationId: z.uuid(),
+        vendorResearch: vendorResearchSchema,
+      }),
+    )
+    .max(50),
+  truncated: z.boolean(),
+  nextAfterId: z.uuid().nullable(),
+  checkedAt: z.iso.datetime(),
+});
 const plan = z.strictObject({
   tasks: z
     .array(
@@ -463,13 +484,60 @@ export class ProjectWork {
       throw new Error("Use a profile with at least 8192 context tokens.");
     return text.slice(0, budget);
   }
+  private async selectVendorTask(j: any, signal: AbortSignal) {
+    let afterId: string | null = null;
+    while (true) {
+      signal.throwIfAborted();
+      const page = vendorPage.parse(
+        await this.call(j, "tasks.vendor", {
+          projectId: j.input.projectId,
+          limit: 50,
+          afterId,
+        }),
+      );
+      // Reject overlapping/reversed pages and cursors that cannot make progress.
+      let previous = afterId;
+      for (const task of page.tasks) {
+        if (previous !== null && task.id <= previous)
+          throw Error("Vendor task page is not in stable ID order.");
+        previous = task.id;
+      }
+      if (
+        page.truncated
+          ? !page.tasks.length || page.nextAfterId !== previous
+          : page.nextAfterId !== null
+      )
+        throw Error("Vendor task page has an invalid cursor.");
+      const selected = page.tasks.find((task) => {
+        const metadata = vendorMetadata(task.vendorResearch);
+        return (
+          task.status === "Open" &&
+          task.organizationId === metadata.organizationId &&
+          !(j.vendorCompleted || []).some(
+            (t: any) => t.id === task.id && t.version === task.version,
+          ) &&
+          !(j.vendorIssues || []).some(
+            (t: any) => t.taskId === task.id && t.version === task.version,
+          )
+        );
+      });
+      if (selected) return selected;
+      if (!page.truncated) return undefined;
+      afterId = page.nextAfterId;
+    }
+  }
   private async run(j: any, signal: AbortSignal) {
     return this.taskTurn("CRM project work", signal, (queuedSignal) =>
       this.runExclusive(j, queuedSignal),
     );
   }
   private async runExclusive(j: any, signal: AbortSignal) {
-    if (j.automatic && !j.pending?.length && !j.claim) {
+    if (
+      j.automatic &&
+      !j.input.vendorResearch &&
+      !j.pending?.length &&
+      !j.claim
+    ) {
       const tasks = await this.call(j, "tasks.list", {
         projectId: j.input.projectId,
       });
@@ -568,40 +636,7 @@ export class ProjectWork {
               )
             )
               throw Error("Vendor project task access is no longer enabled.");
-            const listed = await this.call(j, "tasks.list", {
-              projectId: j.input.projectId,
-            });
-            const tasks = z
-              .array(
-                z.object({
-                  id: z.uuid(),
-                  version: z.number().int().positive(),
-                  status: z.string(),
-                  data: z.record(z.string(), z.unknown()),
-                }),
-              )
-              .max(1000)
-              .parse(listed.tasks);
-            selected = tasks.find((task) => {
-              const metadata = task.data.vendorResearch;
-              try {
-                const vendor = vendorMetadata(metadata);
-                return (
-                  task.status === "Open" &&
-                  task.data.category === "AI review" &&
-                  task.data.organizationId === vendor.organizationId &&
-                  !(j.vendorCompleted || []).some(
-                    (t: any) => t.id === task.id && t.version === task.version,
-                  ) &&
-                  !(j.vendorIssues || []).some(
-                    (t: any) =>
-                      t.taskId === task.id && t.version === task.version,
-                  )
-                );
-              } catch {
-                return false;
-              }
-            });
+            selected = await this.selectVendorTask(j, signal);
             if (!selected) return false;
           }
           j.claim = {
@@ -611,7 +646,7 @@ export class ProjectWork {
               ? {
                   taskId: selected.id,
                   version: selected.version,
-                  vendorDigest: vendorDigest(selected.data.vendorResearch),
+                  vendorDigest: vendorDigest(selected.vendorResearch),
                 }
               : {}),
           };
@@ -650,7 +685,7 @@ export class ProjectWork {
             if (
               task.id !== j.claim.taskId ||
               task.version !== j.claim.version ||
-              claimed.task.status !== "Open" ||
+              task.data.status !== "Open" ||
               task.data.category !== "AI review" ||
               task.data.organizationId !== metadata.organizationId ||
               vendorDigest(metadata) !== j.claim.vendorDigest
