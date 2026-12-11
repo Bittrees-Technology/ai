@@ -53,6 +53,10 @@ returns its original identity without retiring another row. Controls, sequence
 high-water values, task IDs and retry budgets are preserved. Queued/running rows
 and callbacks protected by the owning queue are excluded.
 
+Idle local callbacks that return no work also retain their terminal queue entry.
+They follow the same export/archive policy. Frequent polling can therefore reach
+the history cap sooner and will hold until its evidence is exported.
+
 At 10,000 rows in either the current or history table, the owning queue requires
 an exact verified export and archives 1,000 oldest eligible terminal rows before
 admitting new work. There is no automatic export or authority change. Failure to

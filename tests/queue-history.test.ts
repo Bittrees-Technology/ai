@@ -545,3 +545,40 @@ test("loose export permissions and source triggers cannot authorize retirement o
     f.clean();
   }
 });
+
+test("an idle callback retains a terminal entry until verified archival", async () => {
+  const f = fixture(0, 0);
+  f.db.prepare("UPDATE controls SET value=0 WHERE id=1").run();
+  const queue = new AgentQueue(f.path, f.vault, options);
+  try {
+    assert.equal(
+      await queue.run(
+        "Local task",
+        new AbortController().signal,
+        async () => false,
+      ),
+      false,
+    );
+    const row = queue.list()[0]!;
+    assert.equal(row.state, "returned");
+    assert.equal(row.label, "Local task");
+    const exported = exportQueueHistory(f.db, f.path, f.vault, options);
+    archiveQueueHistory(f.db, f.path, f.vault, options, exported.manifest, 1);
+    assert.equal(count(f.db, "entries"), 0);
+    const archive = new Database(
+      join(f.directory, "agent-queue-history-archive.db"),
+      { readonly: true },
+    );
+    try {
+      assert.equal(
+        (archive.prepare("SELECT id FROM records").get() as { id: string }).id,
+        row.id,
+      );
+    } finally {
+      archive.close();
+    }
+  } finally {
+    await queue.close();
+    f.clean();
+  }
+});

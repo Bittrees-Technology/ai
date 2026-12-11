@@ -165,15 +165,13 @@ export class AgentQueue {
       const result = await work(signal);
       signal.throwIfAborted();
       row.state = "returned";
-      if (result === false && label === "Local task") row.label = "";
       return result;
     } catch (error) {
       row.state = signal.aborted ? "cancelled" : "held";
       throw error;
     } finally {
       row.updatedAt = Date.now();
-      if (row.label) this.save(row);
-      else this.db.prepare("DELETE FROM entries WHERE id=?").run(row.id);
+      this.save(row);
       signal.removeEventListener("abort", onAbort);
       this.controllers.delete(row.id);
       void previous.then(release);
