@@ -121,10 +121,14 @@ export function CrmPublicationControls({
           target="_blank"
           rel="noreferrer"
         >
-          CRM’s connection page
+          Open CRM’s AI connection page
         </a>
         . Save a proposal here, send its exact content to CRM, then review the
-        destination and audience there. Approval alone does not publish.
+        destination and audience there.
+      </p>
+      <p className="hint">
+        Publication remains source-reviewed in CRM. Approval here does not
+        publish.
       </p>
       <p role="status">{notice}</p>
       <button

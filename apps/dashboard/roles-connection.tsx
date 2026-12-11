@@ -20,7 +20,9 @@ export function RolesConnection({
     [policy, setPolicy] = useState<any>(null),
     [report, setReport] = useState<any>(null),
     [busy, setBusy] = useState(false),
-    [remove, setRemove] = useState(false);
+    [remove, setRemove] = useState(false),
+    [disconnectConfirmationOpen, setDisconnectConfirmationOpen] =
+      useState(false);
   const epoch = useRef(0),
     working = useRef(false),
     mounted = useRef(true);
@@ -122,9 +124,20 @@ export function RolesConnection({
   }
   const connection = status?.connection;
   const hasPolicy = connection?.actions?.includes("read_own_policy") === true;
+  const expiry = connection?.expiresAt
+    ? formatRelativeExpiry(connection.expiresAt)
+    : null;
   return (
     <article className="card roles-connection">
-      <p><a href="https://ai.bittrees.org/administration" target="_blank" rel="noopener noreferrer">Project administration and roles</a></p>
+      <p>
+        <a
+          href="https://ai.bittrees.org/administration"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Project administration and roles
+        </a>
+      </p>
       <h3>Roles</h3>
       <p>
         View your own linked-wallet observations. Reported roles and permissions
@@ -243,7 +256,12 @@ export function RolesConnection({
               : connection.state === "expired"
                 ? "Connection expired"
                 : "Disconnect is pending; access is paused"}{" "}
-            · expires {new Date(connection.expiresAt).toLocaleString()}
+            {connection.expiresAt && (
+              <>
+                · expires {new Date(connection.expiresAt).toLocaleString()}
+                {expiry && <> ({expiry})</>}
+              </>
+            )}
           </p>
           <button
             disabled={busy || connection.state !== "stored"}
@@ -274,19 +292,49 @@ export function RolesConnection({
           )}
           <button
             disabled={busy}
-            onClick={() =>
-              void act(async () => {
-                clear();
-                try {
-                  await api(base + "/disconnect", "POST", {});
-                } finally {
-                  await refresh();
-                }
-              })
-            }
+            onClick={() => setDisconnectConfirmationOpen(true)}
           >
             Disconnect at Roles
           </button>
+          {disconnectConfirmationOpen && (
+            <section
+              className="connection-confirmation"
+              role="alertdialog"
+              aria-labelledby="roles-disconnect-title"
+              aria-describedby="roles-disconnect-description"
+            >
+              <h4 id="roles-disconnect-title">Disconnect at Roles?</h4>
+              <p id="roles-disconnect-description">
+                This will stop this Mac’s approved access at Roles. It does not
+                remove the local credential; remove that separately below if you
+                also want to delete it from this Mac.
+              </p>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setDisconnectConfirmationOpen(false)}
+              >
+                Cancel
+              </button>{" "}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void act(async () => {
+                    setDisconnectConfirmationOpen(false);
+                    clear();
+                    try {
+                      await api(base + "/disconnect", "POST", {});
+                    } finally {
+                      await refresh();
+                    }
+                  })
+                }
+              >
+                Confirm disconnect at Roles
+              </button>
+            </section>
+          )}
           <p>
             Local removal only deletes this device’s credential. Revoke in Roles
             to stop source access. Existing independent exports have their own
@@ -441,4 +489,20 @@ export function RolesConnection({
       )}
     </article>
   );
+}
+
+function formatRelativeExpiry(expiresAt: string): string | null {
+  const timestamp = Date.parse(expiresAt);
+  if (!Number.isFinite(timestamp)) return null;
+  const remaining = timestamp - Date.now();
+  if (remaining <= 0) return "expired";
+  const minutes = Math.ceil(remaining / 60_000);
+  if (minutes < 60)
+    return `expires in ${minutes} minute${minutes === 1 ? "" : "s"}`;
+  const hours = Math.ceil(minutes / 60);
+  if (hours < 48) {
+    return `${hours < 24 ? "expires in" : "expires in about"} ${hours} hour${hours === 1 ? "" : "s"}`;
+  }
+  const days = Math.ceil(hours / 24);
+  return `expires in about ${days} day${days === 1 ? "" : "s"}`;
 }

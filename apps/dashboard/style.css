@@ -303,6 +303,73 @@ small {
 summary {
   cursor: pointer;
 }
+.connection-status-index {
+  border: 1px solid #cbdce1;
+  border-left: 4px solid #28685c;
+  padding: 18px 20px;
+  margin: 24px 0;
+}
+.connection-status-heading {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 18px;
+}
+.connection-status-heading h3 {
+  margin: 0;
+}
+.connection-status-heading p {
+  margin: 6px 0 0;
+}
+.connection-status-list {
+  list-style: none;
+  padding: 0;
+  margin: 14px 0 0;
+}
+.connection-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-top: 1px solid #dce6e9;
+  padding: 10px 0;
+}
+.connection-status-row a {
+  font-weight: 600;
+}
+.connection-state-badge {
+  border: 1px solid #aebfc4;
+  border-radius: 999px;
+  color: #35525b;
+  font-size: 0.88rem;
+  padding: 3px 9px;
+  white-space: nowrap;
+}
+.connection-state-badge[data-state="Connected"] {
+  border-color: #75a997;
+  color: #28685c;
+}
+.connection-state-badge[data-state="Expired"],
+.connection-state-badge[data-state="Action needed"] {
+  border-color: #cf9a70;
+  color: #8a4c24;
+}
+.connection-state-badge[data-state="Disabled"] {
+  color: #617b85;
+}
+.connection-section-description {
+  color: #617b85;
+  margin: 12px 0 20px;
+}
+.connection-confirmation {
+  border-left: 4px solid #cf9a70;
+  margin: 20px 0;
+  padding: 12px 16px;
+  background: #fff8f1;
+}
+.connection-confirmation h4 {
+  margin-top: 0;
+}
 .danger {
   margin-top: 35px;
   padding-top: 15px;
