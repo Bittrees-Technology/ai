@@ -383,6 +383,14 @@ test("source throttling stops repeated reads without starving task writes", asyn
     connector.project("tasks.list", {}, f.id),
     /SOURCE_RATE_LIMITED/,
   );
+  await assert.rejects(
+    connector.project(
+      "tasks.vendor",
+      { projectId: randomUUID(), limit: 50, afterId: null },
+      f.id,
+    ),
+    /SOURCE_RATE_LIMITED/,
+  );
   assert.equal(requests, before);
   await connector.project("tasks.create", {}, f.id);
   assert.equal(requests, before + 1);

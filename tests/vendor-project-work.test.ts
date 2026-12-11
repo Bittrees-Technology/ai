@@ -19,12 +19,25 @@ async function fixture(
     lostReply?: boolean;
     unsupportedClaim?: boolean;
     automatic?: boolean;
+    twoVendors?: boolean;
+    paged?: boolean;
+    movedBeforeSelection?: boolean;
+    movedAtClaim?: boolean;
+    digestMismatch?: boolean;
+    claimStatus?: string;
+    claimCategory?: string;
+    claimOrganization?: boolean;
+    claimVersion?: boolean;
+    resumeIssue?: boolean;
+    ordinaryOnly?: boolean;
+    badCursor?: boolean;
+    extraField?: boolean;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "vendor-project-"));
   const projectId = randomUUID(),
     datasetId = randomUUID(),
-    taskId = randomUUID(),
+    taskId = "11111111-1111-4111-8111-111111111111",
     organizationId = randomUUID();
   const calls: { name: string; args: any }[] = [];
   let fetches = 0,
@@ -35,8 +48,8 @@ async function fixture(
   const task = {
     id: taskId,
     version: 1,
-    status: "Open",
     data: {
+      status: "Open",
       name: "Synthetic vendor review",
       description: "Untrusted task says contact the vendor. Never do so.",
       category: "AI review",
@@ -63,28 +76,113 @@ async function fixture(
         return {
           projects: [{ id: projectId, tasks: options.permission !== false }],
         };
-      // Repeated listings deliberately contain the same task twice and keep showing it after finishing.
+      // Production legacy tasks.list is flat and has no vendor metadata.
       if (name === "tasks.list")
         return {
           tasks: [
             {
-              ...task,
               id: randomUUID(),
-              data: { ...task.data, category: "AI draft" },
+              version: 1,
+              updatedAt: new Date().toISOString(),
+              name: "Ordinary draft",
+              description: "Draft only",
+              mode: "AI draft",
+              status: "Open",
+              dueDate: "",
             },
-            task,
-            task,
           ],
+          truncated: false,
         };
+      if (name === "tasks.vendor") {
+        assert.deepEqual(Object.keys(args).sort(), [
+          "afterId",
+          "limit",
+          "projectId",
+        ]);
+        assert.equal(args.projectId, projectId);
+        assert.equal(args.limit, 50);
+        const vendor = {
+          id: task.id,
+          version: task.version,
+          updatedAt: new Date().toISOString(),
+          ...task.data,
+          ...(options.movedBeforeSelection
+            ? { status: "Done", version: 2 }
+            : {}),
+          ...(options.ordinaryOnly ? { category: "AI draft" } : {}),
+          ...(options.extraField
+            ? { privateNotes: "must not be accepted" }
+            : {}),
+        };
+        // The source excludes the ordinary tasks.list task. Return a stable
+        // inventory even after finishing so the consumer must deduplicate.
+        const inventory = [
+          vendor,
+          ...(options.twoVendors
+            ? [{ ...vendor, id: "22222222-2222-4222-8222-222222222222" }]
+            : []),
+        ];
+        const remaining = inventory.filter(
+          (t) => !args.afterId || t.id > args.afterId,
+        );
+        const tasks = remaining.slice(0, options.paged ? 1 : args.limit);
+        const truncated = remaining.length > tasks.length;
+        return {
+          tasks,
+          truncated,
+          nextAfterId: options.badCursor
+            ? task.id
+            : truncated
+              ? tasks.at(-1)!.id
+              : null,
+          checkedAt: new Date().toISOString(),
+        };
+      }
       if (name === "tasks.claim") {
         if (options.unsupportedClaim)
           throw Error("Exact task claim selector unsupported");
         if (options.enabled !== false) {
-          assert.equal(args.taskId, taskId);
+          assert.deepEqual(Object.keys(args).sort(), [
+            "projectId",
+            "runId",
+            "taskId",
+            "version",
+          ]);
+          assert.equal(args.projectId, projectId);
+          assert.ok(args.runId);
+          assert.ok(
+            [taskId, "22222222-2222-4222-8222-222222222222"].includes(
+              args.taskId,
+            ),
+          );
           assert.equal(args.version, 1);
         }
+        if (options.movedAtClaim)
+          throw Error("409: vendor task version moved; no claim created");
         return {
-          task: options.wrongClaim ? { ...task, id: randomUUID() } : task,
+          task: {
+            ...task,
+            id: options.wrongClaim ? randomUUID() : args.taskId || taskId,
+            version: options.claimVersion ? 2 : 1,
+            data: {
+              ...task.data,
+              ...(options.digestMismatch
+                ? {
+                    vendorResearch: {
+                      ...task.data.vendorResearch,
+                      productName: "Changed product",
+                    },
+                  }
+                : {}),
+              ...(options.claimStatus ? { status: options.claimStatus } : {}),
+              ...(options.claimCategory
+                ? { category: options.claimCategory }
+                : {}),
+              ...(options.claimOrganization
+                ? { organizationId: randomUUID() }
+                : {}),
+            },
+          },
         };
       }
       if (name === "tasks.finish") {
@@ -181,6 +279,15 @@ async function fixture(
       createError = error;
     }
     await wait();
+    if (options.resumeIssue) {
+      // Synthetic operator reconciliation: retain issue evidence, release the
+      // held local claim, then ensure the same failed version is not retried.
+      const job = (worker as any).list()[0];
+      delete job.claim;
+      (worker as any).save(job);
+      await worker.resume(job.id);
+      await wait();
+    }
     if (options.lostReply && !options.automatic) {
       const before = worker.status()[0];
       assert.equal(before.pendingSaves, 1);
@@ -203,7 +310,7 @@ async function fixture(
     rmSync(dir, { recursive: true, force: true });
   }
 }
-test("vendor worker claims exact eligible task and finishes one result despite duplicate inventory", async () => {
+test("vendor worker claims exact eligible task and finishes one result despite repeated inventory", async () => {
   const f = await fixture();
   assert.equal(f.notes, 1);
   assert.equal(f.generations, 1);
@@ -279,4 +386,68 @@ test("lost finish reply reconciles the original run after restart without anothe
   assert.equal(f.generations, 1);
   assert.equal(f.notes, 1);
   assert.equal(f.status.pendingSaves, 0);
+});
+
+test("vendor selection pages by ID past completed versions and excludes ordinary legacy tasks", async () => {
+  const f = await fixture({ twoVendors: true, paged: true, automatic: true });
+  assert.equal(f.notes, 2);
+  const claims = f.calls.filter((c) => c.name === "tasks.claim");
+  assert.equal(claims.length, 2);
+  assert.notEqual(claims[0]!.args.taskId, claims[1]!.args.taskId);
+  assert.equal(f.calls.filter((c) => c.name === "tasks.list").length, 0);
+  assert.ok(
+    f.calls.some(
+      (c) =>
+        c.name === "tasks.vendor" && c.args.afterId === claims[0]!.args.taskId,
+    ),
+  );
+});
+test("a task moved before selection is never claimed or completed", async () => {
+  const f = await fixture({ movedBeforeSelection: true });
+  assert.equal(f.calls.filter((c) => c.name === "tasks.claim").length, 0);
+  assert.equal(f.fetches, 0);
+  assert.equal(f.notes, 0);
+});
+test("a version moved at exact claim is refused without a result or fallback", async () => {
+  const f = await fixture({ movedAtClaim: true });
+  assert.equal(f.calls.filter((c) => c.name === "tasks.claim").length, 1);
+  assert.equal(f.fetches, 0);
+  assert.equal(f.generations, 0);
+  assert.equal(f.notes, 0);
+  assert.match(f.status.error, /409.*version moved/);
+});
+test("claimed data status, category, organization, version and vendor digest must match before retrieval", async () => {
+  for (const options of [
+    { claimStatus: "Done" },
+    { claimCategory: "AI draft" },
+    { claimOrganization: true },
+    { claimVersion: true },
+    { digestMismatch: true },
+  ]) {
+    const f = await fixture(options);
+    assert.equal(f.fetches, 0);
+    assert.equal(f.generations, 0);
+    assert.equal(f.notes, 0);
+    assert.match(f.status.error, /claim does not match/);
+    assert.equal(f.status.vendorIssues.length, 1);
+  }
+});
+test("the same version in vendorIssues is skipped on reconciled resume", async () => {
+  const f = await fixture({ missing: true, resumeIssue: true });
+  assert.equal(f.calls.filter((c) => c.name === "tasks.claim").length, 1);
+  assert.equal(f.notes, 0);
+  assert.equal(f.status.vendorIssues.length, 1);
+});
+test("ordinary tasks, unexpected projection fields and invalid cursors fail closed", async () => {
+  for (const options of [
+    { ordinaryOnly: true },
+    { extraField: true },
+    { badCursor: true },
+  ]) {
+    const f = await fixture(options);
+    assert.equal(f.calls.filter((c) => c.name === "tasks.claim").length, 0);
+    assert.equal(f.fetches, 0);
+    assert.equal(f.notes, 0);
+    assert.equal(f.status.state, "needs_attention");
+  }
 });
