@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentQueue } from "../modules/agents/queue.js";
+import { exportQueueHistory } from "../modules/agents/queue-history.js";
 import { AgentProfiles } from "../modules/agents/profiles.js";
 import { AgentCoordinator } from "../modules/agents/coordinator.js";
 import { Vault } from "../modules/storage/vault.js";
@@ -320,7 +321,7 @@ test("workflow profile changes model and context but fences changed assignments"
   }
 });
 
-test("full legacy queue retains every encrypted receipt and processes new work across restart", async () => {
+test("full legacy queue requires verified export and retains every encrypted receipt across archive and restart", async () => {
   const s = setup();
   await s.q.close();
   const { default: Database } = await import("better-sqlite3");
@@ -346,7 +347,20 @@ test("full legacy queue retains every encrypted receipt and processes new work a
       db.prepare("INSERT INTO entries VALUES(?,?)").run(r.id, r.value);
   })();
   db.close();
-  let q = new AgentQueue(join(s.dir, "queue.db"), s.vault);
+  const historyOptions = {
+    profile: "personal",
+    appVersion: "0.1.0",
+    availableBytes: () => 40 * 1024 ** 3,
+  };
+  const exportDb = new Database(join(s.dir, "queue.db"));
+  exportQueueHistory(
+    exportDb,
+    join(s.dir, "queue.db"),
+    s.vault,
+    historyOptions,
+  );
+  exportDb.close();
+  let q = new AgentQueue(join(s.dir, "queue.db"), s.vault, historyOptions);
   let calls = 0;
   await q.run("new work", new AbortController().signal, async () => {
     calls++;
@@ -355,15 +369,25 @@ test("full legacy queue retains every encrypted receipt and processes new work a
   await q.close();
   const check = new Database(join(s.dir, "queue.db"));
   const retained = check
-    .prepare("SELECT id,value FROM history ORDER BY sequence")
+    .prepare("SELECT id,value FROM entries ORDER BY rowid LIMIT 9000")
     .all();
-  assert.deepEqual(retained, rows); // Exact ciphertext, not regenerated summaries.
+  assert.deepEqual(retained, rows.slice(1000));
+  const archive = new Database(join(s.dir, "agent-queue-history-archive.db"), {
+    readonly: true,
+  });
+  const archived = (
+    archive
+      .prepare("SELECT id,ciphertext FROM records ORDER BY position")
+      .all() as { id: string; ciphertext: string }[]
+  ).map((r) => ({ id: r.id, value: Buffer.from(r.ciphertext, "base64") }));
+  assert.deepEqual(archived, rows.slice(0, 1000)); // Exact ciphertext across both stores.
+  archive.close();
   assert.equal(
     (check.prepare("SELECT count(*) AS n FROM entries").get() as any).n,
-    1,
+    9001,
   );
   check.close();
-  q = new AgentQueue(join(s.dir, "queue.db"), s.vault);
+  q = new AgentQueue(join(s.dir, "queue.db"), s.vault, historyOptions);
   assert.equal(q.status().history.length, 100);
   assert.equal(q.status().history.at(-1)?.label, "new work");
   q.pause();

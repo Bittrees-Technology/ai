@@ -1,8 +1,10 @@
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { statfsSync } from "node:fs";
-import { dirname } from "node:path";
 import { Vault } from "../storage/vault.js";
+import {
+  archiveVerifiedQueueHistory,
+  type HistoryOptions,
+} from "./queue-history.js";
 export type TaskTurn = <T>(
   label: string,
   signal: AbortSignal,
@@ -30,6 +32,10 @@ export class AgentQueue {
   constructor(
     private path: string,
     private vault: Vault,
+    private historyOptions: HistoryOptions = {
+      profile: "personal",
+      appVersion: "0.1.0",
+    },
   ) {
     this.db = new Database(path);
     this.db.pragma("journal_mode = WAL");
@@ -72,50 +78,20 @@ export class AgentQueue {
   }
   private retainHistory() {
     const count = (
-      this.db.prepare("SELECT count(*) AS n FROM entries").get() as {
-        n: number;
-      }
+      this.db
+        .prepare(
+          "SELECT max((SELECT count(*) FROM entries),(SELECT count(*) FROM history)) AS n",
+        )
+        .get() as { n: number }
     ).n;
     if (count < 10000) return;
-    const fs = statfsSync(dirname(this.path));
-    const pages = Number(this.db.pragma("page_count", { simple: true }));
-    const size = Number(this.db.pragma("page_size", { simple: true }));
-    if (
-      fs.bavail * fs.bsize < 20 * 1024 ** 3 ||
-      pages * size >= 256 * 1024 ** 2
-    )
-      throw Error(
-        "Queue history needs verified export; storage reserve retained",
-      );
-    // Copy ciphertext and retire only the identical terminal working row in one
-    // transaction. Every receipt remains durable; active callbacks are untouched.
-    this.db
-      .transaction(() => {
-        const rows = this.db
-          .prepare("SELECT id,value FROM entries ORDER BY rowid")
-          .all() as { id: string; value: Buffer }[];
-        let moved = 0;
-        for (const r of rows) {
-          if (this.controllers.has(r.id)) continue;
-          const row = this.vault.open<QueueEntry>(
-            r.value,
-            "agent-queue:" + r.id,
-          );
-          if (!["returned", "held", "cancelled"].includes(row.state)) continue;
-          this.db
-            .prepare("INSERT INTO history(id,value) VALUES(?,?)")
-            .run(r.id, r.value);
-          if (
-            this.db
-              .prepare("DELETE FROM entries WHERE id=? AND value=?")
-              .run(r.id, r.value).changes !== 1
-          )
-            throw Error("Queue receipt changed during retention");
-          moved++;
-        }
-        if (!moved) throw Error("Queue has no terminal history to retain");
-      })
-      .immediate();
+    archiveVerifiedQueueHistory(
+      this.db,
+      this.path,
+      this.vault,
+      new Set(this.controllers.keys()),
+      this.historyOptions,
+    );
   }
   status() {
     const rows = this.list();
@@ -189,15 +165,13 @@ export class AgentQueue {
       const result = await work(signal);
       signal.throwIfAborted();
       row.state = "returned";
-      if (result === false && label === "Local task") row.label = "";
       return result;
     } catch (error) {
       row.state = signal.aborted ? "cancelled" : "held";
       throw error;
     } finally {
       row.updatedAt = Date.now();
-      if (row.label) this.save(row);
-      else this.db.prepare("DELETE FROM entries WHERE id=?").run(row.id);
+      this.save(row);
       signal.removeEventListener("abort", onAbort);
       this.controllers.delete(row.id);
       void previous.then(release);
