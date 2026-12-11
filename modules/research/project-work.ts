@@ -492,7 +492,9 @@ export class ProjectWork {
         await this.call(j, "tasks.vendor", {
           projectId: j.input.projectId,
           limit: 50,
-          afterId,
+          // The source accepts an omitted cursor, not null. Sending null is
+          // rejected as invalid input before any page is returned.
+          ...(afterId === null ? {} : { afterId }),
         }),
       );
       // Reject overlapping/reversed pages and cursors that cannot make progress.

@@ -94,11 +94,12 @@ async function fixture(
           truncated: false,
         };
       if (name === "tasks.vendor") {
-        assert.deepEqual(Object.keys(args).sort(), [
-          "afterId",
-          "limit",
-          "projectId",
-        ]);
+        assert.deepEqual(
+          Object.keys(args).sort(),
+          args.afterId
+            ? ["afterId", "limit", "projectId"]
+            : ["limit", "projectId"],
+        );
         assert.equal(args.projectId, projectId);
         assert.equal(args.limit, 50);
         const vendor = {
