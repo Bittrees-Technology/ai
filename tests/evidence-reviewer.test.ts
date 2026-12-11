@@ -634,3 +634,23 @@ test("oversized structured output is held with no automatic retry", async () => 
     f.close();
   }
 });
+test("malformed output and provider errors expose only a fixed review failure", async () => {
+  for (const kind of ["malformed", "provider"] as const) {
+    const f = fixture();
+    try {
+      f.options.runtime.generate = async () => {
+        if (kind === "provider") throw Error("SYNTHETIC_PRIVATE_ERROR");
+        return "SYNTHETIC_PRIVATE_OUTPUT";
+      };
+      await assert.rejects(f.review(), (error: Error) => {
+        assert.equal(error.message, "INVALID_REVIEW");
+        assert.ok(!String(error).includes("SYNTHETIC_PRIVATE"));
+        return true;
+      });
+      f.reopen();
+      await assert.rejects(f.review(), /HELD/);
+    } finally {
+      f.close();
+    }
+  }
+});

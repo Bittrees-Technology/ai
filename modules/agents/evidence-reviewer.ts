@@ -372,7 +372,9 @@ export class IndependentEvidenceReviewer {
     } catch (error) {
       controller.abort();
       o.journal.settle(id, inputDigest);
-      throw error;
+      throw error instanceof WorkReviewError
+        ? error
+        : new WorkReviewError("INVALID_REVIEW");
     } finally {
       clearTimeout(timer);
     }
