@@ -15,6 +15,7 @@
     "start": "node dist/apps/companion/start.js",
     "recover": "node dist/apps/companion/recover-cli.js",
     "activate": "node dist/apps/companion/activate-cli.js",
+    "queue:history": "tsx scripts/queue-history.ts",
     "test:browser-private": "playwright test --config scripts/private-browser.config.ts",
     "build:remote": "vite build --config scripts/remote-web.config.ts",
     "build:site": "vite build --config scripts/site.config.ts",
