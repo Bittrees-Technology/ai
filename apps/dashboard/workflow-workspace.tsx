@@ -32,7 +32,7 @@ export function WorkflowWorkspace(props: {
             ["agents", "Task queue & agents"],
             ["instructions", "Saved instructions"],
             ["recurring", "Recurring work"],
-            ["permissions", "Connection & permissions"],
+            ["permissions", "Bittrees Workflows"],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -52,7 +52,11 @@ export function WorkflowWorkspace(props: {
             follow-up tasks. Each keeps its own trigger, model and completion
             rules.
           </p>
-          <WorkTools {...props} onCreated={props.onTask} />
+          <WorkTools
+            {...props}
+            onCreated={props.onTask}
+            onCentral={() => setView("permissions")}
+          />
         </>
       )}
       {view === "agents" && <Agents api={props.api} models={props.profiles} />}

@@ -19,6 +19,11 @@ type View = {
   replacementReviewReady?: CentralEnrollmentStatus["replacementReviewReady"];
   recoveryReviewExpiresAt?: number;
 };
+type GatewayView = {
+  configured?: boolean;
+  enabled?: boolean;
+  progress?: { state?: string } | null;
+};
 type NativeReview = { postMessage: (body: null) => Promise<boolean> };
 const connection = "/v1/workflows/central/connection";
 
@@ -28,6 +33,7 @@ export function CentralEnrollment({
   api: (path: string, method?: string, body?: unknown) => Promise<any>;
 }) {
   const [view, setView] = useState<View>(),
+    [gateway, setGateway] = useState<GatewayView | null>(null),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [rolesOpened, setRolesOpened] = useState(false),
@@ -49,6 +55,14 @@ export function CentralEnrollment({
       },
       () => {
         if (active.current) setError("Could not check the Mac connection.");
+      },
+    );
+    void api("/v1/workflows/central").then(
+      (result) => {
+        if (active.current) setGateway(result);
+      },
+      () => {
+        if (active.current) setGateway(null);
       },
     );
     return () => {
@@ -163,6 +177,14 @@ export function CentralEnrollment({
       // A local status read without active consent cannot supersede a known
       // expired request. Keep the existing review visible for reconciliation.
       if (active.current && action === "start") setRolesOpened(false);
+      if (active.current && action !== "status") {
+        void api("/v1/workflows/central").then(
+          (current) => {
+            if (active.current) setGateway(current);
+          },
+          () => undefined,
+        );
+      }
       if (
         active.current &&
         (action !== "status" ||
@@ -224,10 +246,36 @@ export function CentralEnrollment({
       ) : !view ? (
         <p role="status">Checking the Mac connection…</p>
       ) : complete ? (
-        <p role="status">
-          This Mac is registered. CRM access and task permissions are set up
-          separately.
-        </p>
+        <>
+          <p role="status">
+            This Mac is registered. CRM access and task permissions are set up
+            separately.
+          </p>
+          <section
+            className="workflow-next-step"
+            role="status"
+            aria-labelledby="workflow-next-step-title"
+          >
+            <h4 id="workflow-next-step-title">One native step remains</h4>
+            <p>
+              In the Bittrees AI menu, choose{" "}
+              <strong>Prepare Workflows gateway…</strong>. This is a separate
+              60-second review; enrollment alone does not prepare the gateway
+              credential.
+            </p>
+            {gateway && (
+              <p>
+                Current gateway state:{" "}
+                {gateway.configured
+                  ? gateway.enabled
+                    ? "configured and active"
+                    : "configured and paused"
+                  : "not configured"}
+                {gateway.progress?.state ? ` (${gateway.progress.state})` : ""}.
+              </p>
+            )}
+          </section>
+        </>
       ) : view.reconciliation === "not-committed" ? (
         <>
           <p role="status">
