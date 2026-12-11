@@ -58,6 +58,7 @@ export async function publicPage(
   redirects = 0,
   transport = publicTransport,
   maxRedirects = 3,
+  linkPaths = /team|people|leadership|professionals|partners|about|contact|location|investments|strategies|philosophy/i,
 ): Promise<{ url: string; text: string; links: string[] }> {
   const url = sourceURL(raw, hosts);
   const addresses = await transport.lookup(url.hostname, {
@@ -127,6 +128,7 @@ export async function publicPage(
       redirects + 1,
       transport,
       maxRedirects,
+      linkPaths,
     );
   if (response.status !== 200 || !/text\/(html|plain)/i.test(response.type))
     throw new Error("Source unavailable or unsupported");
@@ -135,11 +137,7 @@ export async function publicPage(
   ].flatMap((m) => {
     try {
       const u = sourceURL(new URL(decode(m[1]!), url).href, hosts);
-      return /team|people|leadership|professionals|partners|about|contact|location|investments|strategies|philosophy/i.test(
-        u.pathname,
-      )
-        ? [u.href]
-        : [];
+      return linkPaths.test(u.pathname) ? [u.href] : [];
     } catch {
       return [];
     }
