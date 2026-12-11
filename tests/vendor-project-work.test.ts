@@ -18,6 +18,7 @@ async function fixture(
     missing?: boolean;
     lostReply?: boolean;
     unsupportedClaim?: boolean;
+    automatic?: boolean;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "vendor-project-"));
@@ -94,7 +95,7 @@ async function fixture(
         } else assert.equal(args.result, runs.get(args.runId));
         if (options.lostReply && !replyLost) {
           replyLost = true;
-          throw Error("Uncertain source result");
+          throw Error("SOURCE_UNAVAILABLE");
         }
         return { taskId, noteId: "same-original-note" };
       }
@@ -160,18 +161,27 @@ async function fixture(
   try {
     let createError;
     try {
-      await worker.create({
+      const input = {
         confirmed: true,
         projectId,
         profileId: "synthetic",
         mode: "work",
         ...(options.enabled === false ? {} : { vendorResearch: true }),
-      });
+      };
+      if (options.automatic)
+        await worker.configureAutomatic({
+          enabled: true,
+          confirmed: true,
+          projectId,
+          profileId: "synthetic",
+          vendorResearch: true,
+        });
+      else await worker.create(input);
     } catch (error) {
       createError = error;
     }
     await wait();
-    if (options.lostReply) {
+    if (options.lostReply && !options.automatic) {
       const before = worker.status()[0];
       assert.equal(before.pendingSaves, 1);
       await worker.close();
@@ -202,6 +212,18 @@ test("vendor worker claims exact eligible task and finishes one result despite d
   assert.match(
     f.calls.find((c) => c.name === "tasks.finish")!.args.result,
     /AI draft; no vendor contact/,
+  );
+});
+test("automatic vendor source uncertainty holds the original pending finish for review", async () => {
+  const f = await fixture({ lostReply: true, automatic: true });
+  assert.equal(f.notes, 1);
+  assert.equal(f.generations, 1);
+  assert.equal(f.status.state, "needs_attention");
+  assert.equal(f.status.pendingSaves, 1);
+  assert.equal(f.calls.filter((c) => c.name === "tasks.finish").length, 1);
+  assert.equal(
+    f.status.claim.runId,
+    f.calls.find((c) => c.name === "tasks.finish")!.args.runId,
   );
 });
 test("default-off vendor tasks never fetch, generate or save a result", async () => {

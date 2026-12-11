@@ -381,6 +381,7 @@ export class ProjectWork {
         if (
           !abort.signal.aborted &&
           j.automatic &&
+          !j.input.vendorResearch &&
           ["SOURCE_RATE_LIMITED", "SOURCE_UNAVAILABLE"].includes(j.error)
         ) {
           j.state = "waiting";
