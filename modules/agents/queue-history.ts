@@ -95,6 +95,7 @@ function regular(path: string) {
   if (
     !s.isFile() ||
     s.isSymbolicLink() ||
+    s.nlink !== 1 ||
     s.size > maximumBytes ||
     (s.mode & 0o077) !== 0 ||
     s.uid !== process.getuid?.()
@@ -370,7 +371,23 @@ function archivedRows(db: Database.Database) {
     .all() as Row[];
 }
 function archiveState(db: Database.Database) {
+  const schema = db
+    .prepare(
+      "SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name",
+    )
+    .all() as { type: string; name: string; sql: string }[];
+  if (
+    schema.some(
+      (r) =>
+        r.type === "trigger" ||
+        r.type === "view" ||
+        (r.type === "table" &&
+          !["records", "batches", "manifests"].includes(r.name)),
+    )
+  )
+    throw held();
   return {
+    schema,
     rows: archivedRows(db),
     batches: (
       db.prepare("SELECT id,value FROM batches ORDER BY id").all() as {
@@ -449,7 +466,11 @@ export function archiveQueueHistory(
             .prepare("SELECT value FROM batches WHERE id=?")
             .get(batchId) as { value: Buffer } | undefined;
           const total = (
-            archive.prepare("SELECT count(*) AS n FROM records").get() as {
+            archive
+              .prepare(
+                "SELECT (SELECT count(*) FROM records)+(SELECT count(*) FROM batches)+(SELECT count(*) FROM manifests) AS n",
+              )
+              .get() as {
               n: number;
             }
           ).n;

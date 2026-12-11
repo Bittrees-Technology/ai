@@ -582,3 +582,44 @@ test("an idle callback retains a terminal entry until verified archival", async 
     f.clean();
   }
 });
+
+test("missing archived rows and archive triggers cannot be repaired by signing a new batch", () => {
+  for (const damage of [
+    "DELETE FROM records",
+    "CREATE TRIGGER unsafe AFTER INSERT ON records BEGIN DELETE FROM records; END",
+  ]) {
+    const f = fixture();
+    try {
+      const e = exportQueueHistory(f.db, f.path, f.vault, options);
+      let checks = 0;
+      assert.throws(() =>
+        archiveQueueHistory(
+          f.db,
+          f.path,
+          f.vault,
+          {
+            ...options,
+            availableBytes: () => (++checks >= 3 ? 0 : 40 * 1024 ** 3),
+          },
+          e.manifest,
+          1,
+        ),
+      );
+      const a = new Database(
+        join(f.directory, "agent-queue-history-archive.db"),
+      );
+      a.exec(damage);
+      a.close();
+      // Different N selects a new batch. Prior evidence must still verify first.
+      assert.throws(
+        () =>
+          archiveQueueHistory(f.db, f.path, f.vault, options, e.manifest, 2),
+        { message: queueHistoryHold },
+      );
+      assert.equal(count(f.db, "history"), 3);
+      assert.equal(count(f.db, "entries"), 1);
+    } finally {
+      f.clean();
+    }
+  }
+});
