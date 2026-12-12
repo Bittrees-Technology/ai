@@ -528,6 +528,9 @@ const projectWork = new ProjectWork(
     };
   },
   modelTurns.run,
+  undefined,
+  undefined,
+  () => agentProfiles,
 );
 const qualificationResearch = new QualificationResearch(
   join(content.directory, "qualification-research.db"),

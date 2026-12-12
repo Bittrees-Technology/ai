@@ -1,3 +1,4 @@
+import { RoleRoutingError } from "../../modules/agents/profiles.js";
 import { savedInvestorInput } from "../../modules/workflows/local-investor-review.js";
 import { checkForUpdates } from "./updates.js";
 import type { QualificationResearch } from "../../modules/research/qualification.js";
@@ -894,6 +895,24 @@ export function localApi({
     ),
   );
   if (agents) {
+    app.get("/v1/agents/roles", (_req, res) =>
+      res.json({ items: agents.profiles.roles() }),
+    );
+    app.post("/v1/agents/roles", (req, res) =>
+      res.json(agents.profiles.saveRole(req.body)),
+    );
+    app.delete("/v1/agents/roles/:slug", (req, res) => {
+      z.strictObject({}).parse(req.body ?? {});
+      agents.profiles.removeRole(req.params.slug);
+      res.status(204).end();
+    });
+    for (const action of ["enable", "disable"] as const)
+      app.post(`/v1/agents/roles/:slug/${action}`, (req, res) => {
+        z.strictObject({}).parse(req.body ?? {});
+        res.json(
+          agents.profiles.enableRole(req.params.slug, action === "enable"),
+        );
+      });
     app.post("/v1/agents/cloud/key", (req, res) => {
       if (!agents.cloud) throw Error("Cloud unavailable");
       res.json(agents.cloud.install(req.body));
@@ -2461,7 +2480,8 @@ export function localApi({
     const code =
       err?.type === "entity.too.large"
         ? "PAYLOAD_TOO_LARGE"
-        : err instanceof VendorHoldConflict ||
+        : err instanceof RoleRoutingError ||
+            err instanceof VendorHoldConflict ||
             err instanceof CompanionRelayError ||
             err instanceof PrivatePeerCheckError ||
             err instanceof PrivateTaskError ||

@@ -121,6 +121,10 @@ export class Ollama {
       throw new ModelError("REMOTE_MODEL_DENIED");
     return { profile: structuredClone(profile), digest: model.digest };
   }
+  // Explicit role selection bypasses only workflow-wide model overrides.
+  async pinForRole(raw: unknown, signal?: AbortSignal): Promise<PinnedModel> {
+    return this.pin(raw, signal);
+  }
   async capabilities(model: PinnedModel, signal?: AbortSignal) {
     await this.verify(model, signal);
     const info = (await this.call(

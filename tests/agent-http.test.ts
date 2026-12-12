@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { localApi } from "../apps/companion/http.js";
@@ -84,6 +84,124 @@ test("agent configuration and queue stay behind existing local authentication an
       200,
     );
     assert.equal(queue.status().paused, true);
+    const role = {
+      slug: "vendor-verifier",
+      name: "Vendor verifier",
+      provider: "local",
+      modelProfileId: "local",
+      taskKinds: ["vendor"],
+      workflow: "crm-project-work",
+      enabled: false,
+      revision: 1,
+    };
+    const request = (
+      path: string,
+      method: string,
+      body?: unknown,
+      auth = true,
+      origin?: string,
+    ) =>
+      fetch(base + path, {
+        method,
+        headers: {
+          ...(auth ? headers : { "Content-Type": "application/json" }),
+          ...(origin ? { Origin: origin } : {}),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    for (const [path, method, body] of [
+      ["/roles", "GET", undefined],
+      ["/roles", "POST", role],
+      ["/roles/vendor-verifier", "DELETE", {}],
+      ["/roles/vendor-verifier/enable", "POST", {}],
+      ["/roles/vendor-verifier/disable", "POST", {}],
+    ] as const) {
+      assert.equal((await request(path, method, body, false)).status, 401);
+      assert.equal(
+        (await request(path, method, body, true, "https://evil.test")).status,
+        403,
+      );
+    }
+    for (const bad of [
+      { ...role, apiKey: "never-echo-this-secret" },
+      { ...role, slug: "INVALID" },
+      { ...role, taskKinds: ["mail"] },
+      { ...role, revision: 0 },
+    ]) {
+      const response = await request("/roles", "POST", bad);
+      assert.equal(response.status, 400);
+      assert.doesNotMatch(await response.text(), /never-echo|apiKey/);
+    }
+    assert.deepEqual(
+      await (await request("/roles", "POST", role)).json(),
+      role,
+    );
+    assert.equal((await request("/roles", "POST", role)).status, 409);
+    assert.equal(
+      (
+        await request("/roles/vendor-verifier/enable", "POST", {
+          enabled: true,
+        })
+      ).status,
+      400,
+    );
+    const enabled = await (
+      await request("/roles/vendor-verifier/enable", "POST", {})
+    ).json();
+    assert.deepEqual(enabled, { ...role, enabled: true, revision: 2 });
+    const listed = await (await request("/roles", "GET")).json();
+    assert.deepEqual(listed, { items: [enabled] });
+    assert.deepEqual((await (await fetch(base, { headers })).json()).roles, [
+      enabled,
+    ]);
+    assert.doesNotMatch(
+      JSON.stringify(listed),
+      /apiKey|token|knowledge|methodology|secret/,
+    );
+    assert.equal(
+      (
+        await (
+          await request("/roles/vendor-verifier/disable", "POST", {})
+        ).json()
+      ).enabled,
+      false,
+    );
+    assert.equal(
+      (await request("/roles/vendor-verifier", "DELETE", {})).status,
+      204,
+    );
+    assert.deepEqual(await (await request("/roles", "GET")).json(), {
+      items: [],
+    });
+    const profile = profiles.save({
+      id: randomUUID(),
+      name: "test",
+      role: "test",
+      methodology: "test",
+      knowledge: [],
+      provider: "local",
+      modelProfileId: "local",
+    });
+    assert.equal(
+      (
+        await request("/bindings", "POST", {
+          workflow: "crm-project-work",
+          profile: profile.id,
+          taskKind: "vendor",
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await request("/bindings", "POST", {
+          workflow: "crm-project-work",
+          profile: profile.id,
+          taskKind: "mail",
+        })
+      ).status,
+      400,
+    );
   } finally {
     await queue.close();
     await agents.close();
