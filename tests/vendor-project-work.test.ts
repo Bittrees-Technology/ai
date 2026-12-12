@@ -34,12 +34,18 @@ async function fixture(
     extraField?: boolean;
     capacity?: boolean;
     vendorRateLimit?: boolean;
+    rateLimitOnce?: boolean;
+    retryAfter?: number;
+    longQuote?: boolean;
+    twoHosts?: boolean;
+    restartCooldown?: boolean;
     exercise?: (context: {
       worker: ProjectWork;
       task: any;
       connector: any;
       calls: { name: string; args: any }[];
       wait: () => Promise<void>;
+      advance: (ms: number) => void;
     }) => Promise<void>;
   } = {},
 ) {
@@ -129,7 +135,21 @@ async function fixture(
         const inventory = [
           vendor,
           ...(options.twoVendors
-            ? [{ ...vendor, id: "22222222-2222-4222-8222-222222222222" }]
+            ? [
+                {
+                  ...vendor,
+                  id: "22222222-2222-4222-8222-222222222222",
+                  ...(options.twoHosts
+                    ? {
+                        vendorResearch: {
+                          ...task.data.vendorResearch,
+                          homepage: "https://second.example/",
+                          approvedHosts: ["second.example"],
+                        },
+                      }
+                    : {}),
+                },
+              ]
             : []),
         ];
         const remaining = inventory.filter(
@@ -176,6 +196,15 @@ async function fixture(
             version: options.claimVersion ? 2 : 1,
             data: {
               ...task.data,
+              ...(options.twoHosts && args.taskId !== taskId
+                ? {
+                    vendorResearch: {
+                      ...task.data.vendorResearch,
+                      homepage: "https://second.example/",
+                      approvedHosts: ["second.example"],
+                    },
+                  }
+                : {}),
               ...(options.digestMismatch
                 ? {
                     vendorResearch: {
@@ -227,7 +256,7 @@ async function fixture(
           {
             field: "productIdentity",
             sourceId: "vendor-2",
-            quote: "Example Miner 200TH",
+            quote: options.longQuote ? "x".repeat(501) : "Example Miner 200TH",
           },
           {
             field: "price",
@@ -238,25 +267,38 @@ async function fixture(
       });
     },
   };
-  const review = new VendorReview(async (url) => {
-    fetches++;
-    if (options.vendorRateLimit)
+  let clock = Date.now();
+  const review = new VendorReview(
+    async (url) => {
+      fetches++;
+      if (
+        options.vendorRateLimit &&
+        (!options.twoHosts || new URL(url).hostname === "vendor.example") &&
+        (!options.rateLimitOnce || fetches === 1)
+      )
+        return {
+          status: 429,
+          retryAfter: options.retryAfter ?? 61,
+          finalUrl: url,
+          failure: "rate_limited" as const,
+        };
       return {
-        status: 429,
-        retryAfter: 61,
-        finalUrl: url,
-        failure: "rate_limited" as const,
+        url,
+        text: url.endsWith("/")
+          ? "Home"
+          : options.missing
+            ? "Other product"
+            : "Example Miner 200TH. Price USD 100.",
+        links: [new URL("/products/miner", url).href],
       };
-    return {
-      url,
-      text: url.endsWith("/")
-        ? "Home"
-        : options.missing
-          ? "Other product"
-          : "Example Miner 200TH. Price USD 100.",
-      links: ["https://vendor.example/products/miner"],
-    };
-  });
+    },
+    () => clock,
+    {
+      wait: async (ms) => {
+        clock += ms;
+      },
+    },
+  );
   const vault = new Vault(randomBytes(32));
   const open = () =>
     new ProjectWork(
@@ -297,7 +339,29 @@ async function fixture(
       createError = error;
     }
     await wait();
-    await options.exercise?.({ worker, task, connector, calls, wait });
+    if (options.restartCooldown) {
+      const before = worker.status()[0];
+      await worker.close();
+      worker = open();
+      assert.deepEqual(worker.status()[0].vendorState, before.vendorState);
+      assert.deepEqual(
+        worker.status()[0].vendorDeferred,
+        before.vendorDeferred,
+      );
+      clock += 61000;
+      await worker.resume(before.id);
+      await wait();
+    }
+    await options.exercise?.({
+      worker,
+      task,
+      connector,
+      calls,
+      wait,
+      advance: (ms) => {
+        clock += ms;
+      },
+    });
     if (options.resumeIssue) {
       const job = worker.status()[0];
       await worker.releaseVendorHold(job.id, {
@@ -783,25 +847,104 @@ test("a source rate-limit stop releases its local claim without an issue record"
   });
 });
 
-test("vendor HTTP rate-limit persists a distinct typed issue and original claim without generation or finish", async () => {
+test("vendor throttle exhausts only one retry, leaves Open without a final issue", async () => {
   const f = await fixture({ vendorRateLimit: true });
-  assert.equal(f.fetches, 1);
+  assert.equal(f.fetches, 2);
   assert.equal(f.generations, 0);
   assert.equal(f.notes, 0);
   assert.equal(f.taskStatus, "Open");
   assert.equal(f.status.state, "needs_attention");
-  assert.equal(f.status.vendorIssues[0].code, "rate_limited");
-  assert.deepEqual(f.status.vendorIssues[0].fetchFailures, [
-    {
-      url: "https://vendor.example/",
-      status: 429,
-      retryAfter: 61,
-      failure: "rate_limited",
-    },
-  ]);
+  assert.equal(f.status.vendorIssues, undefined);
   assert.equal(
-    f.status.claim.runId,
+    f.status.vendorDeferred[0].runId,
     f.calls.find((c) => c.name === "tasks.claim")!.args.runId,
   );
   assert.equal(f.calls.filter((c) => c.name === "tasks.finish").length, 0);
+});
+test("manual all-cooling job sleeps then resumes the original claim without a final issue", async () => {
+  const f = await fixture({ vendorRateLimit: true, rateLimitOnce: true });
+  assert.equal(f.notes, 1);
+  assert.equal(f.status.state, "complete");
+  assert.equal(f.status.vendorIssues, undefined);
+  const claims = f.calls.filter((c) => c.name === "tasks.claim");
+  assert.equal(claims.length, 2);
+  assert.equal(claims[0]!.args.runId, claims[1]!.args.runId);
+});
+for (const options of [
+  { automatic: true, retryAfter: 61 },
+  { retryAfter: 301 },
+]) {
+  test(`all-cooling job waits with nextCheckAt: ${JSON.stringify(options)}`, async () => {
+    const f = await fixture({ vendorRateLimit: true, ...options });
+    assert.equal(f.fetches, 1);
+    assert.equal(f.notes, 0);
+    assert.equal(f.taskStatus, "Open");
+    assert.equal(f.status.state, "waiting");
+    assert.ok(f.status.nextCheckAt > Date.now());
+    assert.equal(f.status.vendorIssues, undefined);
+    assert.equal(f.status.vendorDeferred.length, 1);
+  });
+}
+
+test("selection works another host before waiting for a deferred cooling host", async () => {
+  const f = await fixture({
+    twoVendors: true,
+    twoHosts: true,
+    vendorRateLimit: true,
+    rateLimitOnce: true,
+  });
+  assert.equal(f.notes, 2);
+  assert.equal(f.status.state, "complete");
+  assert.equal(f.status.vendorIssues, undefined);
+  const claims = f.calls.filter((c) => c.name === "tasks.claim");
+  assert.deepEqual(
+    claims.map((c) => c.args.taskId),
+    [
+      "11111111-1111-4111-8111-111111111111",
+      "22222222-2222-4222-8222-222222222222",
+      "11111111-1111-4111-8111-111111111111",
+    ],
+  );
+  assert.equal(claims[0]!.args.runId, claims[2]!.args.runId);
+});
+test("automatic waiting job resumes after cooldown with same operation and no final issue", async () => {
+  const f = await fixture({
+    automatic: true,
+    vendorRateLimit: true,
+    rateLimitOnce: true,
+    exercise: async ({ worker, calls, advance, wait }) => {
+      const j = worker.status()[0];
+      assert.equal(j.state, "waiting");
+      advance(61000);
+      await worker.resume(j.id);
+      await wait();
+      const claims = calls.filter((c) => c.name === "tasks.claim");
+      assert.equal(claims[0]!.args.runId, claims[1]!.args.runId);
+    },
+  });
+  assert.equal(f.notes, 1);
+  assert.equal(f.status.vendorIssues, undefined);
+});
+test("oversized model quote yields a field-specific hold without saving", async () => {
+  const f = await fixture({ longQuote: true });
+  assert.equal(f.notes, 0);
+  assert.equal(f.taskStatus, "Open");
+  assert.match(
+    f.status.vendorIssues[0].error,
+    /excerpts.0.quote: too_big \(maximum 500\)/,
+  );
+});
+
+test("durable automatic cooldown resumes after restart without resetting retry or request budget", async () => {
+  const f = await fixture({
+    automatic: true,
+    vendorRateLimit: true,
+    rateLimitOnce: true,
+    restartCooldown: true,
+  });
+  assert.equal(f.notes, 1);
+  assert.equal(f.status.vendorIssues, undefined);
+  const claims = f.calls.filter((c) => c.name === "tasks.claim");
+  assert.equal(claims[0]!.args.runId, claims[1]!.args.runId);
+  assert.ok(f.fetches <= 6);
 });

@@ -278,7 +278,10 @@ async function fixture(
   };
   const page = async (url: string) => ({
     url,
-    text: "Example Miner. Price USD 100.",
+    text:
+      kinds[0] === "vendor" && url.endsWith("/")
+        ? "Home"
+        : "Example Miner. Price USD 100.",
     links: ["https://vendor.example/products/miner"],
   });
   const worker = new ProjectWork(
@@ -290,7 +293,7 @@ async function fixture(
     () => ({ reason: "ready", seconds: 10 }),
     undefined,
     new SupplierReview(page),
-    new VendorReview(page),
+    new VendorReview(page, () => 1_800_000_000_000, { wait: async () => {} }),
     () => profiles,
   );
   const wait = async () => {

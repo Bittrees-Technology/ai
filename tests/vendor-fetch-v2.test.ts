@@ -14,6 +14,8 @@ import {
   vendorContext,
   vendorTokens,
   VendorFetchIssue,
+  VendorCooldown,
+  vendorOutputHold,
 } from "../modules/research/vendor-review.js";
 
 const metadata = (extra = {}) => ({
@@ -124,7 +126,7 @@ function fixture(
     calls,
     waits,
     transport,
-    run: () => reader.sources(m, signal()),
+    run: (extra = {}) => reader.sources({ ...m, ...extra }, signal()),
     advance: (ms: number) => {
       now += ms;
     },
@@ -179,8 +181,8 @@ test("all approved hosts and www/apex canonical redirects resolve once before di
     "https://shop.example/products/example-miner/",
   );
   assert.match(note(pages, f.m), /Price €1999/);
-  assert.ok(f.calls[1]!.at - f.calls[0]!.at >= 500);
-  assert.ok(f.calls[3]!.at - f.calls[2]!.at >= 500);
+  assert.ok(f.calls[1]!.at - f.calls[0]!.at >= 2500);
+  assert.ok(f.calls[3]!.at - f.calls[2]!.at >= 2500);
 });
 
 test("every allowlist entry is used without admitting subdomains or lookalikes", async () => {
@@ -196,10 +198,10 @@ test("every allowlist entry is used without admitting subdomains or lookalikes",
     homepage: "https://vendor0.example/",
     approvedHosts: hosts,
   });
-  assert.equal((await f.run()).productIds.length, 7);
+  assert.equal((await f.run()).productIds.length, 1);
   assert.deepEqual(
     f.calls.map((c) => new URL(c.url).hostname),
-    hosts,
+    hosts.slice(0, 2),
   );
   assert.throws(() =>
     vendorMetadata(metadata({ approvedHosts: [...hosts, "ninth.example"] })),
@@ -270,50 +272,57 @@ test("exact-URL supplier reader still refuses canonical redirects", async () => 
 });
 
 for (const status of [429, 503]) {
-  test(`${status} has a typed issue; one bounded retry with Retry-After and host spacing`, async () => {
+  test(`${status} records cooldown, refuses early reentry, retries only once after expiry`, async () => {
     const f = fixture({
       "https://vendor.example/": [
-        { status, headers: { "retry-after": "1" } },
-        { body: product },
-      ],
-    });
-    assert.match(note(await f.run(), f.m), /Price/);
-    assert.equal(f.calls.length, 2);
-    assert.ok(f.calls[1]!.at - f.calls[0]!.at >= 1000);
-    const held = fixture({
-      "https://vendor.example/": [
-        { status, headers: { "retry-after": "0" } },
-        { status, headers: { "retry-after": "0" } },
+        { status, headers: { "retry-after": "60" } },
         { body: product },
       ],
     });
     await assert.rejects(
-      held.run(),
-      (e: any) =>
-        e instanceof VendorFetchIssue &&
-        e.code === "rate_limited" &&
-        e.failures.length === 2 &&
-        e.failures[0]!.status === status,
+      f.run(),
+      (e: any) => e instanceof VendorCooldown && !e.exhausted,
     );
+    await assert.rejects(f.run(), VendorCooldown);
+    assert.equal(f.calls.length, 1);
+    f.advance(60000);
+    assert.match(note(await f.run(), f.m), /Price/);
+    assert.equal(f.calls.length, 2);
+    assert.ok(f.calls[1]!.at - f.calls[0]!.at >= 60000);
+    const held = fixture({
+      "https://vendor.example/": { status, headers: { "retry-after": "0" } },
+    });
+    await assert.rejects(held.run(), VendorCooldown);
+    held.advance(2500);
+    await assert.rejects(
+      held.run(),
+      (e: any) => e instanceof VendorCooldown && e.exhausted,
+    );
+    held.advance(2500);
+    await assert.rejects(held.run(), (e: any) => e.exhausted);
     assert.equal(held.calls.length, 2);
-    assert.equal(held.calls[1]!.at - held.calls[0]!.at, 500);
   });
 }
-
-for (const retryAfter of [undefined, "garbage", "61", "-1"]) {
-  test(`Retry-After ${retryAfter} does not retry or become product-not-found`, async () => {
+for (const retryAfter of [undefined, "garbage", "61", "-1", "900"]) {
+  test(`Retry-After ${retryAfter} sets bounded cooldown without inline retry`, async () => {
     const f = fixture({
       "https://vendor.example/": {
         status: 429,
         headers: retryAfter ? { "retry-after": retryAfter } : {},
       },
     });
-    await assert.rejects(f.run(), (e: any) => e.code === "rate_limited");
+    const expected =
+      retryAfter === "61" ? 61000 : retryAfter === "900" ? 600000 : 60000;
+    await assert.rejects(
+      f.run(),
+      (e: any) =>
+        e instanceof VendorCooldown &&
+        e.nextCheckAt === 1_800_000_000_000 + expected,
+    );
     assert.equal(f.calls.length, 1);
   });
 }
-
-test("Retry-After HTTP dates and the deadline are respected", async () => {
+test("Retry-After HTTP dates are respected", async () => {
   const date = new Date(1_800_000_000_000 + 60000).toUTCString();
   const f = fixture({
     "https://vendor.example/": [
@@ -321,21 +330,13 @@ test("Retry-After HTTP dates and the deadline are respected", async () => {
       { body: product },
     ],
   });
+  await assert.rejects(
+    f.run(),
+    (e: any) => e.nextCheckAt === 1_800_000_060_000,
+  );
+  f.advance(60000);
   await f.run();
-  assert.equal(f.waits[0], 60000);
-  const late = fixture({
-    "https://vendor.example/": {
-      status: 503,
-      headers: { "retry-after": "60" },
-    },
-  });
-  const get = late.transport.get;
-  late.transport.get = (...args: any[]) => {
-    late.advance(550000);
-    return get(...args);
-  };
-  await assert.rejects(late.run(), (e: any) => e.code === "rate_limited");
-  assert.equal(late.calls.length, 1);
+  assert.equal(f.calls[1]!.at - f.calls[0]!.at, 60000);
 });
 
 for (const status of [404, 500, 502]) {
@@ -351,32 +352,30 @@ for (const status of [404, 500, 502]) {
   });
 }
 
-test("redirects and retries consume total attempts, configurable only up to twelve", async () => {
-  for (const cap of [3, 8, 12, 99]) {
-    const routes: Record<string, Response | Response[]> = {
-      "https://vendor.example/": home(
-        Array.from({ length: 20 }, (_, i) => `/products/${i}`),
-      ),
-    };
-    for (let i = 0; i < 20; i++)
-      routes[`https://vendor.example/products/${i}`] = { body: product };
-    const f = fixture(routes, {}, { maxAttempts: cap });
-    await f.run();
-    assert.equal(f.calls.length, Math.min(cap, 12));
+test("redirects consume the shared cold request budget, capped at six", async () => {
+  for (const cap of [3, 6, 12, 99]) {
+    const f = fixture(
+      {
+        "https://vendor.example/": home(
+          Array.from({ length: 20 }, (_, i) => `/products/${i}`),
+        ),
+      },
+      {},
+      { maxAttempts: cap },
+    );
+    await assert.rejects(f.run());
+    assert.equal(f.calls.length, Math.min(cap, 6));
   }
   const f = fixture(
     {
       "https://vendor.example/": { status: 301, headers: { location: "/en/" } },
       "https://vendor.example/en/": home(["/products/miner"]),
-      "https://vendor.example/products/miner": [
-        { status: 503, headers: { "retry-after": "0" } },
-        { body: product },
-      ],
+      "https://vendor.example/products/miner": { status: 503 },
     },
     {},
     { maxAttempts: 3 },
   );
-  await assert.rejects(f.run(), (e: any) => e.code === "rate_limited");
+  await assert.rejects(f.run(), VendorCooldown);
   assert.equal(f.calls.length, 3);
 });
 
@@ -404,17 +403,10 @@ test("depth-2 discovery expands at most two collection/category pages, prioritiz
     { unresolved: ["Shipping to Portugal"] },
   );
   const pages = await f.run();
-  assert.equal(pages.productIds.length, 2);
+  assert.equal(pages.productIds.length, 1);
   assert.deepEqual(
     f.calls.map((c) => new URL(c.url).pathname),
-    [
-      "/",
-      "/collections/miners",
-      "/products/example-miner",
-      "/category/hardware",
-      "/p/example-miner",
-      "/shipping",
-    ],
+    ["/", "/collections/miners", "/products/example-miner", "/shipping"],
   );
   assert.match(note(pages, f.m), /Price/);
 });
@@ -641,45 +633,18 @@ test("a homepage model mention does not disguise a product-page temporary failur
       },
       "https://vendor.example/products/miner": { status },
     });
-    await assert.rejects(
-      f.run(),
-      (e: any) => e.code === (status === 502 ? "server_error" : "rate_limited"),
+    await assert.rejects(f.run(), (e: any) =>
+      status === 502 ? e.code === "server_error" : e instanceof VendorCooldown,
     );
   }
 });
 
-test("cancellation interrupts Retry-After waiting and prevents a retry", async () => {
-  const f = fixture({
-    "https://vendor.example/": {
-      status: 429,
-      headers: { "retry-after": "60" },
-    },
-  });
+test("cancellation interrupts explicit cooldown waiting and prevents a retry", async () => {
   const abort = new AbortController();
-  let waiting!: () => void;
-  const entered = new Promise<void>((resolve) => {
-    waiting = resolve;
-  });
-  const reader = new VendorReview(
-    (url, hosts, signal, opts) =>
-      publicPageOutcome(url, hosts, signal, opts, f.transport),
-    Date.now,
-    {
-      wait: (ms, signal) =>
-        new Promise((_, reject) => {
-          assert.equal(ms, 60000);
-          waiting();
-          signal.addEventListener("abort", () => reject(signal.reason), {
-            once: true,
-          });
-        }),
-    },
-  );
-  const pending = reader.sources(f.m, abort.signal);
-  await entered;
+  const reader = new VendorReview();
+  const pending = reader.waitUntil(Date.now() + 60000, abort.signal);
   abort.abort(Error("Owner cancelled retry"));
-  await assert.rejects(pending, /Owner cancelled retry/);
-  assert.equal(f.calls.length, 1);
+  await assert.rejects(pending, /abort/i);
 });
 
 test("unrelated pages still hold for product-not-found; common named entities decode once", async () => {
@@ -703,11 +668,10 @@ test("oversized temporary-error bodies retain the HTTP rate-limit/server issue",
     const f = fixture({
       "https://vendor.example/": { status, body: Buffer.alloc(3_000_001, 65) },
     });
-    await assert.rejects(
-      f.run(),
-      (e: any) =>
-        e.code === (status === 502 ? "server_error" : "rate_limited") &&
-        e.failures[0].status === status,
+    await assert.rejects(f.run(), (e: any) =>
+      status === 502
+        ? e.code === "server_error" && e.failures[0].status === status
+        : e instanceof VendorCooldown,
     );
   }
 });
@@ -991,7 +955,7 @@ test("quote/source attribution has its own issue; curly punctuation folds withou
   assert.equal(context[0]!.id, "vendor-1");
 });
 
-test("quotes accept 300 characters and reject 301", async () => {
+test("quotes accept 500 characters and map 501 to its exact field", async () => {
   const { vendorAnswerSchema } =
     await import("../modules/research/vendor-review.js");
   const answer = (n: number) => ({
@@ -999,8 +963,18 @@ test("quotes accept 300 characters and reject 301", async () => {
       { field: "productIdentity", sourceId: "vendor-1", quote: "x".repeat(n) },
     ],
   });
-  assert.ok(vendorAnswerSchema.safeParse(answer(300)).success);
-  assert.ok(!vendorAnswerSchema.safeParse(answer(301)).success);
+  assert.ok(vendorAnswerSchema.safeParse(answer(500)).success);
+  const parsed = vendorAnswerSchema.safeParse(answer(501));
+  assert.ok(!parsed.success);
+  assert.match(
+    vendorOutputHold(parsed.error),
+    /excerpts.0.quote: too_big \(maximum 500\)/,
+  );
+  const many = vendorAnswerSchema.safeParse({
+    excerpts: Array(9).fill(answer(1).excerpts[0]),
+  });
+  assert.ok(!many.success);
+  assert.match(vendorOutputHold(many.error), /excerpts: too_big \(maximum 8\)/);
 });
 
 test("Shopify partition sitemap queries are bounded locators, not arbitrary searches", async () => {
@@ -1035,4 +1009,242 @@ test("structured-only hold requires a readable HTML page; fetch size/blocked rea
     });
     await assert.rejects(f.run(), (e: any) => e.code === code);
   }
+});
+
+test("job cache reuses Shopify catalog across products; TTL expiry and job isolation refetch", async () => {
+  const second = "Second Miner 100TH. Price €2000.";
+  const f = fixture({
+    "https://vendor.example/": shopHome,
+    [shopList]: jsonResponse({
+      products: [
+        { title: "Example Miner 200TH", handle: "opaque-one" },
+        { title: "Second Miner 100TH", handle: "opaque-two" },
+      ],
+    }),
+    "https://vendor.example/products/opaque-one": { body: product },
+    "https://vendor.example/products/opaque-two": { body: second },
+  });
+  await f.run();
+  assert.equal(f.calls.length, 3);
+  const before = f.calls.length;
+  const pages = await f.run({ productName: "Second Miner 100TH" });
+  assert.equal(pages.sources.at(-1)!.text, second);
+  assert.equal(f.calls.length - before, 1);
+  assert.equal(f.calls.filter((c) => c.url === shopList).length, 1);
+  f.advance(30 * 60 * 1000);
+  await f.run();
+  assert.equal(f.calls.filter((c) => c.url === shopList).length, 2);
+  await f.reader.sources(f.m, signal(), "different-job");
+  assert.equal(f.calls.filter((c) => c.url === shopList).length, 3);
+});
+
+test("sitemap and Woo search caches are reused and rematched without quoting discovery", async () => {
+  for (const kind of ["woo", "sitemap"] as const) {
+    const locator =
+      kind === "woo" ? wooSearch : "https://vendor.example/sitemap.xml";
+    const f = fixture({
+      "https://vendor.example/": kind === "woo" ? wooHome : { body: "Home" },
+      [locator]:
+        kind === "woo"
+          ? jsonResponse([
+              {
+                name: "Example Miner 200TH",
+                permalink: "https://vendor.example/products/opaque",
+              },
+            ])
+          : xmlResponse(
+              "<urlset><url><loc>https://vendor.example/products/example-miner-200-th</loc></url></urlset>",
+            ),
+      "https://vendor.example/products/opaque": { body: product },
+      "https://vendor.example/products/example-miner-200-th": { body: product },
+    });
+    await f.run();
+    const before = f.calls.length;
+    assert.match(note(await f.run(), f.m), /Price/);
+    assert.equal(f.calls.filter((c) => c.url === locator).length, 1);
+    assert.ok(f.calls.length - before <= 3);
+  }
+});
+
+test("host spacing survives task boundaries and concurrent callers use one network lane", async () => {
+  const f = fixture({
+    "https://vendor.example/": home(["/products/miner"]),
+    "https://vendor.example/products/miner": { body: product },
+  });
+  await Promise.all([f.run(), f.run(), f.run()]);
+  assert.equal(f.calls.length, 4);
+  for (let i = 1; i < f.calls.length; i++)
+    assert.ok(f.calls[i]!.at - f.calls[i - 1]!.at >= 2500);
+});
+
+test("cold six and warm three include redirects; warm network discovery is at most one", async () => {
+  const f = fixture(
+    {
+      "https://vendor.example/": home(["/products/start", "/shipping"]),
+      "https://vendor.example/products/start": {
+        status: 301,
+        headers: { location: "/products/second" },
+      },
+      "https://vendor.example/products/second": {
+        status: 301,
+        headers: { location: "/products/final" },
+      },
+      "https://vendor.example/products/final": { body: product },
+      "https://vendor.example/shipping": { body: "Shipping to Portugal." },
+    },
+    { unresolved: ["Shipping Portugal"] },
+  );
+  await f.run();
+  assert.ok(f.calls.length <= 6);
+  const before = f.calls.length;
+  await f.run();
+  assert.equal(f.calls.length - before, 3);
+  assert.ok(!f.calls.slice(before).some((c) => c.url.endsWith("/shipping")));
+});
+
+test("cache evicts beyond twenty hosts and caps retained bytes", async () => {
+  const routes: Record<string, Response> = {};
+  for (let i = 0; i < 21; i++)
+    routes[`https://vendor${i}.example/`] = { body: product };
+  const f = fixture(routes);
+  const run = (i: number) =>
+    f.run({
+      homepage: `https://vendor${i}.example/`,
+      approvedHosts: [`vendor${i}.example`],
+    });
+  for (let i = 0; i < 21; i++) await run(i);
+  await run(0);
+  assert.equal(
+    f.calls.filter((c) => c.url === "https://vendor0.example/").length,
+    2,
+  );
+  assert.ok((f.reader as any).cache.size <= 20);
+  assert.ok((f.reader as any).cacheBytes <= 12_000_000);
+});
+
+test("redirect destination shares one retry across different entry URLs", async () => {
+  const f = fixture({
+    "https://vendor.example/": {
+      status: 301,
+      headers: { location: "/canonical" },
+    },
+    "https://vendor.example/other": {
+      status: 301,
+      headers: { location: "/canonical" },
+    },
+    "https://vendor.example/canonical": { status: 429 },
+  });
+  await assert.rejects(f.run(), VendorCooldown);
+  f.advance(60000);
+  await assert.rejects(
+    f.run({ homepage: "https://vendor.example/other" }),
+    (e: any) => e.exhausted,
+  );
+  f.advance(60000);
+  await assert.rejects(f.run(), (e: any) => e.exhausted);
+  assert.equal(f.calls.filter((c) => c.url.endsWith("/canonical")).length, 2);
+});
+
+test("cancelled lane waiter does not release another caller into an active fetch", async () => {
+  let entered!: () => void, unblock!: () => void;
+  const ready = new Promise<void>((r) => {
+    entered = r;
+  });
+  const blocked = new Promise<void>((r) => {
+    unblock = r;
+  });
+  let calls = 0;
+  const reader = new VendorReview(async (url) => {
+    calls++;
+    if (calls === 1) {
+      entered();
+      await blocked;
+    }
+    return { url, text: product, links: [] };
+  });
+  const first = reader.sources(metadata(), signal(), "first");
+  await ready;
+  const abort = new AbortController();
+  const second = reader.sources(metadata(), abort.signal, "second");
+  abort.abort(Error("cancel queued reader"));
+  await assert.rejects(second, /cancel queued/);
+  const third = reader.sources(metadata(), signal(), "third");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 1);
+  unblock();
+  await Promise.all([first, third]);
+  assert.equal(calls, 2);
+});
+
+test("rendered note stays at 3500 even when every quote is within 500", async () => {
+  const { vendorAnswerSchema } =
+    await import("../modules/research/vendor-review.js");
+  const quotes = [
+    ["productIdentity", "Example Miner 200TH"],
+    ["price", "Price USD 100"],
+    ["specifications", "32 GB RAM"],
+    ["businessContact", "Contact sales@example.com"],
+    ["shippingNevada", "Shipping to Nevada"],
+    ["shippingPortugal", "Shipping to Portugal"],
+    ["taxes", "Taxes and VAT"],
+    ["warranty", "Warranty"],
+  ].map(([field, prefix]) => ({
+    field,
+    sourceId: "vendor-1",
+    quote: (prefix! + " ").padEnd(500, "x"),
+  }));
+  assert.ok(vendorAnswerSchema.safeParse({ excerpts: quotes }).success);
+  assert.throws(
+    () =>
+      renderVendorReview({ excerpts: quotes }, metadata(), {
+        sources: [
+          {
+            id: "vendor-1",
+            url: "https://vendor.example/products/miner",
+            text: quotes.map((q) => q.quote).join(" "),
+            retrievedAt: "now",
+          },
+        ],
+        unavailable: [],
+        productIds: ["vendor-1"],
+      }),
+    /rendered result.*maximum 3500/,
+  );
+});
+
+test("request and retry reservations are checkpointed before an uncertain dispatch", async () => {
+  const f = fixture({ "https://vendor.example/": { status: 429 } });
+  const state = { cooldowns: {}, retries: {} };
+  const budget = f.reader.budget(f.m, "durable");
+  const receipts: any[] = [];
+  const checkpoint = () => {
+    receipts.push(structuredClone({ state, budget, calls: f.calls.length }));
+  };
+  await assert.rejects(
+    f.reader.sources(f.m, signal(), "durable", state, budget, checkpoint),
+    VendorCooldown,
+  );
+  assert.equal(receipts[0].budget.attempts, 1);
+  assert.equal(receipts[0].calls, 0);
+  f.advance(60000);
+  await assert.rejects(
+    f.reader.sources(f.m, signal(), "durable", state, budget, checkpoint),
+    (e: any) => e.exhausted,
+  );
+  assert.equal(receipts.at(-1).state.retries[f.m.homepage].used, true);
+  assert.equal(receipts.at(-1).calls, 1);
+  assert.equal(budget.attempts, 2);
+});
+
+test("host cooldown applies to another job and reader on the same process clock", async () => {
+  const f = fixture({ "https://vendor.example/": { status: 429 } });
+  await assert.rejects(f.run(), VendorCooldown);
+  await assert.rejects(
+    f.reader.sources(f.m, signal(), "another-job", {
+      cooldowns: {},
+      retries: {},
+    }),
+    VendorCooldown,
+  );
+  assert.equal(f.calls.length, 1);
 });

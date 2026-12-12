@@ -57,7 +57,7 @@ export const vendorAnswerSchema = z.strictObject({
       z.strictObject({
         field: z.enum(fields),
         sourceId: z.string(),
-        quote: z.string().min(1).max(300),
+        quote: z.string().min(1).max(500),
       }),
     )
     .max(8),
@@ -70,9 +70,9 @@ const forbidden =
   /(?:^|\/)(?:account|login|signin|auth|checkout|cart|search|admin)(?:\/|$)/i;
 const searchHosts =
   /(?:^|\.)(?:google\.[a-z.]+|bing\.com|yahoo\.com|duckduckgo\.com|search\.brave\.com)$/i;
-export const VENDOR_MAX_ATTEMPTS = 12;
+export const VENDOR_MAX_ATTEMPTS = 6;
 export const VENDOR_MAX_BYTES = 3_000_000;
-export const VENDOR_HOST_SPACING_MS = 500;
+export const VENDOR_HOST_SPACING_MS = 2500;
 export const VENDOR_DEADLINE_MS = 600000;
 type Metadata = z.infer<typeof vendorResearchSchema>;
 const hostKey = (host: string) => host.toLowerCase().replace(/^www\./, "");
@@ -193,6 +193,54 @@ export function vendorMetadata(raw: unknown) {
   vendorURL(input.homepage, approvedHosts(input));
   return input;
 }
+export type VendorJobState = {
+  cooldowns: Record<string, number>;
+  retries: Record<
+    string,
+    { used: boolean; pending: boolean; nextCheckAt: number }
+  >;
+};
+export type VendorRequestBudget = {
+  attempts: number;
+  discovery: number;
+  limit: number;
+};
+export class VendorCooldown extends Error {
+  constructor(
+    public host: string,
+    public nextCheckAt: number,
+    public exhausted = false,
+  ) {
+    super(
+      exhausted
+        ? `Vendor transient retry exhausted for ${host}; task remains Open; owner review required.`
+        : `Vendor host ${host} cooling until ${new Date(nextCheckAt).toISOString()}; task remains Open.`,
+    );
+  }
+}
+export function vendorOutputHold(error: unknown): string {
+  if (error instanceof z.ZodError) {
+    return (
+      "Vendor model output held: " +
+      error.issues
+        .map(
+          (issue) =>
+            `${issue.path.join(".") || "answer"}: ${issue.code}${issue.code === "too_big" ? ` (maximum ${issue.maximum})` : ""}`,
+        )
+        .join("; ") +
+      "; no result saved."
+    );
+  }
+  return error instanceof Error ? error.message : "Vendor evidence unavailable";
+}
+const CACHE_TTL = 30 * 60 * 1000;
+const CACHE_BYTES = 12_000_000;
+type Cached = { outcome: FetchOutcome; expires: number; bytes: number };
+type HostCache = { entries: Map<string, Cached> };
+// One process-wide lane, including independent jobs/readers. No parallel vendor fetches.
+let vendorLane: Promise<void> = Promise.resolve();
+const pacingClocks = new WeakMap<() => number, Map<string, number>>();
+const cooldownClocks = new WeakMap<() => number, Map<string, number>>();
 type Reader = (
   url: string,
   hosts: string[],
@@ -207,14 +255,151 @@ type VendorOptions = {
 };
 /** Serial public retrieval; redirects and retries consume the SAME attempt budget. */
 export class VendorReview {
+  private cache = new Map<string, HostCache>();
+  private cacheBytes = 0;
+  currentTime() {
+    return this.now();
+  }
+  async waitUntil(at: number, signal: AbortSignal) {
+    const ms = Math.max(0, at - this.now());
+    if (this.options.wait) await this.options.wait(ms, signal);
+    else await delay(ms, undefined, { signal });
+  }
+  private defaultState: VendorJobState = { cooldowns: {}, retries: {} };
+  budget(raw: unknown, job: string): VendorRequestBudget {
+    const input = vendorMetadata(raw);
+    return {
+      attempts: 0,
+      discovery: 0,
+      limit: this.cached(job, input.homepage) ? 3 : 6,
+    };
+  }
+  restore(state: VendorJobState) {
+    let cooldowns = cooldownClocks.get(this.now);
+    if (!cooldowns) {
+      cooldowns = new Map();
+      cooldownClocks.set(this.now, cooldowns);
+    }
+    for (const [host, at] of cooldowns)
+      if (at <= this.now()) cooldowns.delete(host);
+    for (const [host, at] of Object.entries(state.cooldowns))
+      if (at > this.now())
+        cooldowns.set(host, Math.max(at, cooldowns.get(host) ?? 0));
+    return cooldowns;
+  }
+  cooldown(raw: unknown, state: VendorJobState) {
+    const input = vendorMetadata(raw);
+    const cooldowns = this.restore(state);
+    return Math.max(
+      0,
+      ...approvedHosts(input).map((h) => cooldowns.get(hostKey(h)) ?? 0),
+    );
+  }
+  private cached(job: string, url: string) {
+    const key = `${job}:${new URL(url).hostname}`;
+    const host = this.cache.get(key);
+    if (!host) return undefined;
+    for (const [url, entry] of host.entries)
+      if (entry.expires <= this.now()) {
+        host.entries.delete(url);
+        this.cacheBytes -= entry.bytes;
+      }
+    this.cache.delete(key);
+    this.cache.set(key, host);
+    return host.entries.get(url);
+  }
+  private remember(job: string, url: string, outcome: FetchOutcome) {
+    // Cache successful discovery and stable absence, never transient/unsafe failures.
+    if (
+      outcome.failure !== null &&
+      !(outcome.failure === "http" && outcome.status === 404)
+    )
+      return;
+    const bytes = Buffer.byteLength(JSON.stringify(outcome));
+    if (bytes > CACHE_BYTES) return;
+    const key = `${job}:${new URL(url).hostname}`;
+    let host = this.cache.get(key);
+    if (!host) {
+      host = { entries: new Map() };
+      this.cache.set(key, host);
+    }
+    const old = host.entries.get(url);
+    this.cacheBytes -= old?.bytes ?? 0;
+    host.entries.delete(url);
+    host.entries.set(url, { outcome, expires: this.now() + CACHE_TTL, bytes });
+    this.cacheBytes += bytes;
+    // Global bounds are stricter than the per-job 20-host maximum.
+    while (this.cache.size > 20 || this.cacheBytes > CACHE_BYTES) {
+      const first = this.cache.keys().next().value!;
+      for (const entry of this.cache.get(first)!.entries.values())
+        this.cacheBytes -= entry.bytes;
+      this.cache.delete(first);
+    }
+    while (this.cache.has(key) && host.entries.size > 24) {
+      const first = host.entries.keys().next().value!;
+      this.cacheBytes -= host.entries.get(first)!.bytes;
+      host.entries.delete(first);
+    }
+  }
   constructor(
     private fetchPage?: Reader,
     private now = Date.now,
     private options: VendorOptions = {},
   ) {}
-  async sources(raw: unknown, signal: AbortSignal): Promise<VendorPages> {
+  async sources(
+    raw: unknown,
+    signal: AbortSignal,
+    job = "default",
+    state = this.defaultState,
+    budget?: VendorRequestBudget,
+    checkpoint = () => {},
+  ): Promise<VendorPages> {
+    const previous = vendorLane;
+    let release!: () => void;
+    const slot = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vendorLane = previous.then(() => slot);
+    let listener: ReturnType<typeof addAbortListener> | undefined;
+    try {
+      await Promise.race([
+        previous,
+        new Promise<never>((_, reject) => {
+          listener = addAbortListener(signal, () => reject(signal.reason));
+        }),
+      ]);
+      signal.throwIfAborted();
+      return await this.readSources(
+        raw,
+        signal,
+        job,
+        state,
+        budget,
+        checkpoint,
+      );
+    } finally {
+      listener?.[Symbol.dispose]();
+      release();
+    }
+  }
+  private async readSources(
+    raw: unknown,
+    signal: AbortSignal,
+    job: string,
+    state: VendorJobState,
+    budget: VendorRequestBudget | undefined,
+    checkpoint: () => void,
+  ): Promise<VendorPages> {
     const input = vendorMetadata(raw),
       hosts = approvedHosts(input);
+    const cooling = this.cooldown(input, state);
+    if (cooling > this.now())
+      throw new VendorCooldown(
+        hostKey(new URL(input.homepage).hostname),
+        cooling,
+      );
+    const warm = !!this.cached(job, input.homepage);
+    budget ??= { attempts: 0, discovery: 0, limit: warm ? 3 : 6 };
     const deadline = this.now() + VENDOR_DEADLINE_MS;
     const bounded = AbortSignal.any([
       signal,
@@ -225,7 +410,11 @@ export class VendorReview {
       failures: VendorFetchFailure[] = [];
     const maxAttempts = Math.max(
       1,
-      Math.min(12, Math.floor(this.options.maxAttempts ?? VENDOR_MAX_ATTEMPTS)),
+      Math.min(
+        budget.limit,
+        6,
+        Math.floor(this.options.maxAttempts ?? VENDOR_MAX_ATTEMPTS),
+      ),
     );
     const maxBytes = Math.max(
       1,
@@ -240,10 +429,16 @@ export class VendorReview {
       (async (ms, signal) => {
         await delay(ms, undefined, { signal });
       });
-    let attempts = 0,
-      collections = 0;
-    const lastRequest = new Map<string, number>(),
-      seen = new Set<string>();
+    let attempts = budget.attempts,
+      collections = 0,
+      productRequests = 0,
+      policyRequests = 0;
+    let lastRequest = pacingClocks.get(this.now);
+    if (!lastRequest) {
+      lastRequest = new Map();
+      pacingClocks.set(this.now, lastRequest);
+    }
+    const seen = new Set<string>();
     const productIds: string[] = [];
     const requested = requestedVendorFields(input);
     type Entry = {
@@ -277,27 +472,46 @@ export class VendorReview {
       if (this.now() >= deadline)
         throw Error("Vendor research deadline expired; task remains Open.");
     };
+    const retriedURLs = new Set<string>();
     const beforeRequest = async (url: URL) => {
       check();
       if (attempts >= maxAttempts)
         throw Error("Vendor attempt budget exhausted");
-      const key = hostKey(url.hostname),
-        last = lastRequest.get(key);
+      const key = hostKey(url.hostname);
+      const cooling = this.restore(state).get(key) ?? 0;
+      if (cooling > this.now()) throw new VendorCooldown(key, cooling);
+      // Drop old pacing entries; retain all starts inside the spacing window.
+      for (const [h, at] of lastRequest)
+        if (at + spacing <= this.now()) lastRequest.delete(h);
+      const last = lastRequest.get(key);
       const ms =
         last === undefined ? 0 : Math.max(0, last + spacing - this.now());
       if (this.now() + ms >= deadline)
         throw Error("Vendor research deadline expired");
       if (ms) await wait(ms, bounded);
       check();
+      const retry = state.retries[url.href];
+      if (retry?.pending) {
+        if (retry.used && !retriedURLs.has(url.href))
+          throw new VendorCooldown(key, retry.nextCheckAt, true);
+        retry.used = true;
+        retriedURLs.add(url.href);
+      }
       attempts++;
+      budget.attempts = attempts;
+      // Reserve before dispatch so restart cannot replay an uncertain retry or reset the task cap.
+      checkpoint();
       lastRequest.set(key, this.now());
     };
-    while (queue.length && attempts < maxAttempts) {
+    while (queue.length) {
       check();
       const entry = queue.shift()!;
       if (seen.has(entry.url)) continue;
       if (
-        entry.kind &&
+        !(
+          policyPath.test(new URL(entry.url).pathname) &&
+          neededPolicy(entry.url, requested)
+        ) &&
         sources.some(
           (s) =>
             productIds.includes(s.id) &&
@@ -309,13 +523,27 @@ export class VendorReview {
         continue;
       seen.add(entry.url);
       if (entry.collection && ++collections > 2) continue;
-      let outcome: FetchOutcome | undefined;
-      for (let retry = 0; retry <= 1; retry++) {
+      const cacheable = !!entry.kind || entry.depth === 0 || entry.collection;
+      const cached = cacheable ? this.cached(job, entry.url) : undefined;
+      let outcome: FetchOutcome | undefined = cached?.outcome;
+      if (!outcome) {
+        if (attempts >= maxAttempts) continue;
+        if (cacheable) {
+          if (warm && budget.discovery >= 1) continue;
+          budget.discovery++;
+        } else if (
+          policyPath.test(new URL(entry.url).pathname) &&
+          neededPolicy(entry.url, requested)
+        ) {
+          if (policyRequests++ >= 1) continue;
+        } else if (productRequests++ >= (warm ? 1 : 3)) continue;
+        await beforeRequest(new URL(entry.url));
         const pageSignal = AbortSignal.any([
           bounded,
           AbortSignal.timeout(15000),
         ]);
         let listener: ReturnType<typeof addAbortListener> | undefined;
+        let deferred: VendorCooldown | undefined;
         try {
           const aborted = new Promise<never>((_, reject) => {
             listener = addAbortListener(pageSignal, () =>
@@ -323,7 +551,6 @@ export class VendorReview {
             );
           });
           const read = async (): Promise<FetchOutcome> => {
-            await beforeRequest(new URL(entry.url));
             pageSignal.throwIfAborted();
             let firstHop = true;
             const options: PageOptions = {
@@ -337,8 +564,15 @@ export class VendorReview {
                   firstHop = false;
                   return;
                 }
-                await beforeRequest(url);
+                try {
+                  await beforeRequest(url);
+                } catch (error) {
+                  if (error instanceof VendorCooldown) deferred = error;
+                  throw error;
+                }
               },
+              afterRequest: (url) =>
+                lastRequest.set(hostKey(url.hostname), this.now()),
               now: this.now,
               validateURL: (url) => {
                 if (!entry.kind) return vendorURL(url, hosts);
@@ -350,15 +584,20 @@ export class VendorReview {
               },
               linkPaths: /./,
             };
-            if (!this.fetchPage)
-              return publicPageOutcome(entry.url, hosts, pageSignal, options);
-            // Injected transports use the hook for each redirect, just like the public transport.
-            const result = await this.fetchPage(
+            const result = await (this.fetchPage ?? publicPageOutcome)(
               entry.url,
               hosts,
               pageSignal,
               options,
             );
+            lastRequest.set(
+              hostKey(
+                new URL("finalUrl" in result ? result.finalUrl : result.url)
+                  .hostname,
+              ),
+              this.now(),
+            );
+            if (deferred) throw deferred;
             if ("failure" in result) return result;
             return {
               status: 200,
@@ -384,7 +623,8 @@ export class VendorReview {
                 failure: "size",
               };
           }
-        } catch {
+        } catch (error) {
+          if (error instanceof VendorCooldown) throw error;
           check();
           outcome = {
             status: null,
@@ -396,25 +636,47 @@ export class VendorReview {
           listener?.[Symbol.dispose]();
         }
         check();
-        if (outcome.failure === null) break;
-        failures.push({
-          url: outcome.finalUrl,
-          status: outcome.status,
-          retryAfter: outcome.retryAfter,
-          failure: outcome.failure,
-          ...(entry.kind ? { discovery: true as const } : {}),
-        });
-        if (
-          outcome.failure !== "rate_limited" ||
-          retry ||
-          outcome.retryAfter === null ||
-          outcome.retryAfter > 60 ||
-          outcome.retryAfter < 0 ||
-          attempts >= maxAttempts ||
-          this.now() + outcome.retryAfter * 1000 + spacing + 15000 >= deadline
-        )
-          break;
-        await wait(outcome.retryAfter * 1000, bounded);
+        if (outcome.failure !== null) {
+          failures.push({
+            url: outcome.finalUrl,
+            status: outcome.status,
+            retryAfter: outcome.retryAfter,
+            failure: outcome.failure,
+            ...(entry.kind ? { discovery: true as const } : {}),
+          });
+          if (
+            outcome.status === 429 ||
+            outcome.status === 503 ||
+            outcome.failure === "rate_limited"
+          ) {
+            const host = hostKey(new URL(outcome.finalUrl).hostname);
+            const seconds =
+              outcome.retryAfter !== null && outcome.retryAfter >= 0
+                ? Math.min(600, outcome.retryAfter)
+                : 60;
+            const nextCheckAt = this.now() + Math.max(spacing, seconds * 1000);
+            state.cooldowns[host] = nextCheckAt;
+            this.restore(state);
+            if (
+              !state.retries[outcome.finalUrl] &&
+              Object.keys(state.retries).length >= 1000
+            )
+              throw new VendorCooldown(host, nextCheckAt, true);
+            const retry = state.retries[outcome.finalUrl] ?? {
+              used: false,
+              pending: true,
+              nextCheckAt,
+            };
+            retry.pending = true;
+            retry.nextCheckAt = nextCheckAt;
+            state.retries[outcome.finalUrl] = retry;
+            throw new VendorCooldown(host, nextCheckAt, retry.used);
+          }
+        } else {
+          for (const url of retriedURLs) state.retries[url]!.pending = false;
+          checkpoint();
+        }
+        if (cacheable) this.remember(job, entry.url, outcome);
       }
       if (!outcome || outcome.failure !== null) {
         // A temporary vendor failure is an explicit hold even when another page
@@ -428,6 +690,9 @@ export class VendorReview {
         continue;
       }
       const page = outcome.page;
+      // Cached discovery is still untrusted and must obey this task's current allowlist.
+      if (entry.kind) sourceURL(outcome.finalUrl, hosts);
+      else vendorURL(outcome.finalUrl, hosts);
       seen.add(page.url);
       if (!entry.kind && structuredURLs.has(entry.url))
         structuredURLs.add(page.url);
@@ -542,7 +807,9 @@ export class VendorReview {
         id: `vendor-${sources.length + 1}`,
         url: page.url,
         text: page.text,
-        retrievedAt: new Date(this.now()).toISOString(),
+        retrievedAt: new Date(
+          cached ? cached.expires - CACHE_TTL : this.now(),
+        ).toISOString(),
       };
       sources.push(source);
       const pathname = new URL(page.url).pathname;
@@ -662,8 +929,10 @@ export function renderVendorReview(
   metadata: unknown,
   pages: VendorPages,
 ) {
-  const input = vendorMetadata(metadata),
-    answer = vendorAnswerSchema.parse(raw);
+  const input = vendorMetadata(metadata);
+  const parsed = vendorAnswerSchema.safeParse(raw);
+  if (!parsed.success) throw Error(vendorOutputHold(parsed.error));
+  const answer = parsed.data;
   const quotes = new Map<string, { source: Source; quote: string }>();
   for (const item of answer.excerpts) {
     const source = pages.sources.find((s) => s.id === item.sourceId);
@@ -725,6 +994,8 @@ export function renderVendorReview(
     `Unreadable pages: ${pages.unavailable.length}. Acceptance requires source/owner validation. No messages, purchases or vendor confirmation.`,
   ].join("\n\n");
   if (note.length > 3500)
-    throw Error("Vendor evidence exceeds CRM note limit; no result saved.");
+    throw Error(
+      "Vendor rendered result exceeds CRM note limit (maximum 3500 characters); no result saved.",
+    );
   return note;
 }
