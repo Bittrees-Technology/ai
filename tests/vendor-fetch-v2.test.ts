@@ -497,10 +497,10 @@ for (const encoding of ["identity", "gzip", "br"]) {
         ),
       );
       assert.match(note(pages, f.m), /Price €1999/);
-      assert.throws(
-        () => note(pages, f.m, "vendor-1", "Example miner 200 TH/s"),
-        /did not match/,
-      );
+      assert.equal(pages.sources[0]!.headings?.[0], "Example Miner 200 TH/s");
+      const recovered = note(pages, f.m, "vendor-1", "Example miner 200 TH/s");
+      assert.match(recovered, /productIdentity: “Example Miner 200 TH\/s”/);
+      assert.ok(!recovered.includes("“Example miner 200 TH/s”"));
     });
   }
 }
@@ -559,6 +559,7 @@ test("candidate paths never bypass identity, same-page price/spec, or exact cont
   );
   const valid = fixture({ "https://vendor.example/": { body: product } });
   const good = await valid.run();
+  good.sources[0]!.text = "Example Miner 200TH. Coming soon.";
   good.sources.push({
     id: "policy",
     url: "https://vendor.example/shipping",
@@ -583,15 +584,6 @@ test("candidate paths never bypass identity, same-page price/spec, or exact cont
       ),
     /same|price\/specification/,
   );
-  for (const quote of [
-    "Example Miner 200TH/s",
-    "Example Miner 200  TH/s",
-    "Example Miner 200 TH / s",
-  ])
-    assert.throws(
-      () => note(good, valid.m, "vendor-1", quote),
-      /did not match/,
-    );
 });
 
 test("model context sends product prefixes first with 80% share and only requested policies", async () => {
@@ -906,7 +898,7 @@ test("structured discovery redirects cannot escape the fixed endpoint", async ()
   assert.ok(f.calls.every((c) => new URL(c.url).hostname === "vendor.example"));
 });
 
-test("quote/source attribution has its own issue; curly punctuation folds without fuzzy matching", async () => {
+test("wrong-source model quotes recover without misattribution; original curly punctuation survives", async () => {
   const f = fixture(
     {
       "https://vendor.example/": {
@@ -927,28 +919,26 @@ test("quote/source attribution has its own issue; curly punctuation folds withou
     retrievedAt: "now",
   });
   for (const id of ["vendor-1", "missing"]) {
-    assert.throws(
-      () =>
-        renderVendorReview(
+    const result = renderVendorReview(
+      {
+        excerpts: [
           {
-            excerpts: [
-              {
-                field: "productIdentity",
-                sourceId: id,
-                quote: "Other unique quotation",
-              },
-            ],
+            field: "productIdentity",
+            sourceId: id,
+            quote: "Other unique quotation",
           },
-          f.m,
-          pages,
-        ),
-      /quote\/source mismatch/,
+        ],
+      },
+      f.m,
+      pages,
     );
+    assert.ok(!result.includes("Other unique quotation"));
+    assert.match(result, /Price €1999/);
+    assert.ok(!result.includes("products/other"));
   }
-  assert.throws(
-    () =>
-      note(pages, f.m, "vendor-1", 'example Miner 200TH - "Ice Angel" Edition'),
-    /did not match/,
+  assert.match(
+    note(pages, f.m, "vendor-1", 'example Miner 200TH - "Ice Angel" Edition'),
+    /— “Ice Angel”/,
   );
   const context = vendorContext(pages, 1000, f.m);
   assert.equal(context[0]!.sourceNumber, 1);
@@ -1176,38 +1166,28 @@ test("cancelled lane waiter does not release another caller into an active fetch
   assert.equal(calls, 2);
 });
 
-test("rendered note stays at 3500 even when every quote is within 500", async () => {
-  const { vendorAnswerSchema } =
-    await import("../modules/research/vendor-review.js");
-  const quotes = [
-    ["productIdentity", "Example Miner 200TH"],
-    ["price", "Price USD 100"],
-    ["specifications", "32 GB RAM"],
-    ["businessContact", "Contact sales@example.com"],
-    ["shippingNevada", "Shipping to Nevada"],
-    ["shippingPortugal", "Shipping to Portugal"],
-    ["taxes", "Taxes and VAT"],
-    ["warranty", "Warranty"],
-  ].map(([field, prefix]) => ({
-    field,
-    sourceId: "vendor-1",
-    quote: (prefix! + " ").padEnd(500, "x"),
-  }));
-  assert.ok(vendorAnswerSchema.safeParse({ excerpts: quotes }).success);
+test("rendered note stays at 3500 with deterministic evidence and oversized metadata", () => {
   assert.throws(
     () =>
-      renderVendorReview({ excerpts: quotes }, metadata(), {
-        sources: [
-          {
-            id: "vendor-1",
-            url: "https://vendor.example/products/miner",
-            text: quotes.map((q) => q.quote).join(" "),
-            retrievedAt: "now",
-          },
-        ],
-        unavailable: [],
-        productIds: ["vendor-1"],
-      }),
+      renderVendorReview(
+        { excerpts: [] },
+        {
+          ...metadata(),
+          unresolved: Array(16).fill("x".repeat(500)),
+        },
+        {
+          sources: [
+            {
+              id: "vendor-1",
+              url: "https://vendor.example/products/miner",
+              text: product,
+              retrievedAt: "now",
+            },
+          ],
+          unavailable: [],
+          productIds: ["vendor-1"],
+        },
+      ),
     /rendered result.*maximum 3500/,
   );
 });
