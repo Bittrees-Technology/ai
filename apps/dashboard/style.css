@@ -1295,6 +1295,16 @@ select.model-profile-select {
 .connection-setup a + div {
   margin-block-start: 0.5rem;
 }
+.workflow-next-step {
+  margin-block: 1rem;
+  padding: 1rem;
+  border: 1px solid #b9d8d1;
+  border-inline-start: 4px solid #237266;
+  background: #f2f8f6;
+}
+.workflow-next-step h4 {
+  margin-block-start: 0;
+}
 .workflow-advanced {
   margin-block-start: 1rem;
 }

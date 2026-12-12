@@ -1,5 +1,6 @@
 import { AssignmentStatus } from "./assignments.js";
 import { CentralEnrollment } from "./central-enrollment.js";
+import { CentralWorkflows } from "./central-workflows.js";
 import { TaskSyncStatus } from "./task-sync.js";
 import {
   readWorkflowPermissions,
@@ -16,8 +17,14 @@ type WorkflowApi = (
 export function Workflows({ api }: { api: WorkflowApi }) {
   const [showOtherSettings, setShowOtherSettings] = useState(false);
   return (
-    <section>
+    <section aria-label="Bittrees Workflows setup">
+      <h3>Bittrees Workflows</h3>
+      <p>
+        Enroll this Mac, check its central workflow state, and control whether
+        authorized work can run here.
+      </p>
       <CentralEnrollment api={api} />
+      <CentralWorkflows api={api} />
       <AssignmentStatus api={api} />
       <details
         className="workflow-advanced"
@@ -25,7 +32,7 @@ export function Workflows({ api }: { api: WorkflowApi }) {
           if (event.currentTarget.open) setShowOtherSettings(true);
         }}
       >
-        <summary>Other sync and permission settings</summary>
+        <summary>Advanced: other sync and permission settings</summary>
         {showOtherSettings && <OtherWorkflowSettings api={api} />}
       </details>
     </section>
@@ -136,7 +143,7 @@ function OtherWorkflowSettings({ api }: { api: WorkflowApi }) {
       )}
       {data && !data.connected && (
         <>
-          <h3>Connect this Mac</h3>
+          <h3>Connect local workflow permissions</h3>
           <p>{data.deviceLabel}</p>
           <label>
             Local model or engine{" "}
