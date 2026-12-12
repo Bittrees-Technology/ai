@@ -501,3 +501,134 @@ for (const [code, destination] of [
     await expect(page.locator("h1")).toHaveText(destination);
     await expect(banner).toHaveCount(0);
   });
+
+test("dashboard links restore nested views, focus and legacy setup without writes", async ({
+  page,
+}) => {
+  const writes: string[] = [];
+  await fixture(page, async (route, path) => {
+    if (route.request().method() !== "GET") writes.push(path);
+    if (path !== "/v1/workflows/assignments") return false;
+    await route.fulfill({ json: { phase: "disabled", assignments: [] } });
+    return true;
+  });
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  const heading = page.locator("h1");
+  await expect(page).toHaveURL(/#tasks$/);
+  await button("Work activity").click();
+  await expect(page).toHaveURL(/#work-activity$/);
+  await button("Manage workflows").click();
+  await expect(page).toHaveURL(/#workflows$/);
+  await page.getByLabel("Workflow", { exact: true }).selectOption("crm");
+  await expect(page).toHaveURL(/#crm\/drafts$/);
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "Draft from selected CRM records" }),
+  ).toBeVisible();
+  await expect(heading).toBeFocused();
+  await button("Connections").click();
+  await page.getByRole("link", { name: "Roles", exact: true }).click();
+  await expect(page).toHaveURL(/#connections\/roles$/);
+  const roles = page.getByRole("heading", { name: "Roles", exact: true });
+  await expect(roles).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(/#connections$/);
+  await expect(roles).toBeHidden();
+  await page.goForward();
+  await expect(roles).toBeVisible();
+  await expect(heading).toBeFocused();
+  await page.goto("/?workspace&workflow-setup");
+  await expect(page).toHaveURL(/#workflows\/setup$/);
+  const setup = page.getByRole("heading", {
+    name: "Connect this Mac to Workflows",
+  });
+  await expect(setup).toBeVisible();
+  await button("Central workflow status").click();
+  await expect(page).toHaveURL(/#workflows\/central$/);
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "Central workflow status" }),
+  ).toBeVisible();
+  await expect(setup).toBeHidden();
+  expect(writes).toEqual([]);
+});
+
+test("agents constrain workflow IDs and announce a pending assignment once", async ({
+  page,
+}) => {
+  let pending: Route | undefined;
+  await fixture(page, async (route, path) => {
+    if (path === "/v1/agents/bindings") {
+      pending = route;
+      return true;
+    }
+    if (path !== "/v1/agents") return false;
+    await route.fulfill({
+      json: {
+        queue: { waiting: [], history: [] },
+        profiles: [
+          {
+            id: first,
+            name: "Reviewer",
+            role: "",
+            methodology: "",
+            knowledge: [],
+            provider: "local",
+            modelProfileId: "test",
+          },
+        ],
+        bindings: [],
+        drafts: [],
+        openRouter: { enabled: false },
+      },
+    });
+    return true;
+  });
+  await page.getByRole("button", { name: "Workflows", exact: true }).click();
+  await page.getByRole("button", { name: "Task queue & agents" }).click();
+  const workflow = page.getByRole("combobox", { name: "Workflow identifier" });
+  await expect(workflow).toBeVisible();
+  expect(
+    await workflow
+      .locator("option")
+      .evaluateAll((options) =>
+        options.map((o) => (o as HTMLOptionElement).value),
+      ),
+  ).toEqual([
+    "",
+    "local-tasks",
+    "investor-research",
+    "crm-project-work",
+    "qualification-research",
+    "directory-evidence",
+    "central-workflows",
+    "saved-investor-evidence",
+    "recurring-work",
+  ]);
+  await page.getByLabel("Agent profile").selectOption(first);
+  const assign = page.getByRole("button", {
+    name: "Assign selected agent to workflow",
+  });
+  await expect(assign).toBeDisabled();
+  await workflow.selectOption("directory-evidence");
+  await assign.click();
+  await expect.poll(() => !!pending).toBe(true);
+  expect(pending!.request().postDataJSON()).toEqual({
+    workflow: "directory-evidence",
+    profile: first,
+  });
+  await expect(page.locator("main")).toHaveAttribute("aria-busy", "true");
+  await expect(
+    page.getByRole("button", { name: "Lock workspace" }),
+  ).toBeEnabled();
+  const live = page.locator('[aria-live="polite"]');
+  await expect(live).toHaveText("Updating task queue and agents…");
+  await expect(page.getByRole("status")).toHaveCount(0);
+  await pending!.fulfill({ status: 400, json: { error: "INVALID_INPUT" } });
+  await expect(page.getByRole("alert")).toHaveText(
+    "Check your entries and try again.",
+  );
+  await expect(page.locator("main")).toHaveAttribute("aria-busy", "false");
+  await expect(live).toBeEmpty();
+});

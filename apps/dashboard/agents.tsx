@@ -1,14 +1,33 @@
 import { cloudExportText } from "../../modules/agents/cloud-scope.js";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+
+const workflows = {
+  "local-tasks": "Local tasks",
+  "investor-research": "Investor research",
+  "crm-project-work": "CRM project work",
+  "qualification-research": "Qualification research",
+  "directory-evidence": "Directory evidence",
+  "central-workflows": "Central workflows",
+  "saved-investor-evidence": "Saved investor evidence",
+  "recurring-work": "Recurring work",
+};
+
 export function Agents({
   api,
   models,
+  busy,
+  runAction,
+  onError,
 }: {
+  busy: boolean;
+  runAction: (fn: () => Promise<void>, message: string) => Promise<void>;
+  onError: (error: unknown) => void;
   api: (path: string, method?: string, body?: unknown) => Promise<any>;
   models: { id: string; model: string }[];
 }) {
   const [data, setData] = useState<any>();
-  const [error, setError] = useState("");
+  const [loadFailed, setLoadFailed] = useState(false);
+  const readSequence = useRef(0);
   const [cloudKey, setCloudKey] = useState("");
   const [cloudConsent, setCloudConsent] = useState(false);
   const [selected, setSelected] = useState("");
@@ -26,25 +45,31 @@ export function Agents({
   const [workflow, setWorkflow] = useState("");
   const [instruction, setInstruction] = useState("");
   async function refresh() {
+    const sequence = ++readSequence.current;
     try {
-      setData(await api("/v1/agents"));
-      setError("");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not load task queue");
+      const result = await api("/v1/agents");
+      if (sequence !== readSequence.current) return;
+      setData(result);
+      setLoadFailed(false);
+    } catch (error) {
+      if (sequence !== readSequence.current) return;
+      setLoadFailed(true);
+      onError(error);
     }
   }
   useEffect(() => {
     void refresh();
     const t = setInterval(() => void refresh(), 5000);
-    return () => clearInterval(t);
+    return () => {
+      clearInterval(t);
+      readSequence.current++;
+    };
   }, []);
-  async function action(path: string, body: unknown) {
-    try {
+  function action(path: string, body: unknown) {
+    return runAction(async () => {
       await api(path, "POST", body);
       await refresh();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Action failed");
-    }
+    }, "Updating task queue and agents…");
   }
   const chosenProfile = data?.profiles.find(
     (p: any) =>
@@ -69,27 +94,51 @@ export function Agents({
           .map((b) => b.toString(16).padStart(2, "0"))
           .join("")
       : undefined;
-    await action("/v1/agents/tasks", {
+    await api("/v1/agents/tasks", "POST", {
       operationId: crypto.randomUUID(),
       workflow,
       instruction,
       ...(cloudConsent ? { cloudConsent: true, cloudContextHash } : {}),
       ...(selected ? { agentProfileId: selected } : {}),
     });
+    await refresh();
   }
   useEffect(() => setCloudConsent(false), [cloudPreview]);
   const field = (key: string, value: string) =>
     setForm((f) => ({ ...f, [key]: value }));
+  const refreshButton = (
+    <button
+      disabled={busy}
+      onClick={() => void runAction(refresh, "Refreshing agents…")}
+    >
+      Refresh
+    </button>
+  );
+  if (!data)
+    return (
+      <section aria-label="Task coordinator" aria-busy={!loadFailed || busy}>
+        <h3>Task queue & agents</h3>
+        {loadFailed ? (
+          <>
+            <p>Task queue and agents could not be loaded.</p>
+            {refreshButton}
+          </>
+        ) : (
+          <p>Loading task queue and agents…</p>
+        )}
+      </section>
+    );
   return (
-    <section aria-label="Task coordinator">
+    <section aria-label="Task coordinator" aria-busy={busy}>
       <h3>Task queue & agents</h3>
       <p>
         One task runs at a time. The coordinator queues specialists and keeps
         their results separate from confirmed source changes.
       </p>
-      {error && <p role="alert">{error}</p>}
-      <button onClick={() => void refresh()}>Refresh</button>
+      {loadFailed && <p>Queue information may be out of date.</p>}
+      {refreshButton}
       <button
+        disabled={busy}
         onClick={() =>
           void action("/v1/agents/queue", {
             action: data?.queue.paused ? "resume" : "pause",
@@ -99,9 +148,10 @@ export function Agents({
         {data?.queue.paused ? "Resume queue" : "Pause queue"}
       </button>
       <p>
-        Running: {data?.queue.active?.label ?? "None"}. Waiting:{" "}
-        {data?.queue.waiting.length ?? 0}. Pausing holds new work; it does not
-        interrupt the current task.
+        {data.queue.active || data.queue.waiting.length
+          ? `Running: ${data.queue.active?.label ?? "None"}. Waiting: ${data.queue.waiting.length}.`
+          : "The queue is empty."}{" "}
+        Pausing holds new work and lets the current task finish.
       </p>
       <ol>
         {[
@@ -111,6 +161,7 @@ export function Agents({
           <li key={t.id}>
             {t.label} — {t.state}{" "}
             <button
+              disabled={busy}
               onClick={() =>
                 void action("/v1/agents/queue", { action: "cancel", id: t.id })
               }
@@ -122,6 +173,7 @@ export function Agents({
       </ol>
       <details>
         <summary>Recent task receipts</summary>
+        {!data.queue.history.length && <p>No task receipts yet.</p>}
         {data?.queue.history.map((t: any) => (
           <p key={t.id}>
             {t.label} —{" "}
@@ -132,6 +184,7 @@ export function Agents({
         ))}
       </details>
       <h3>Agent profiles</h3>
+      {!data.profiles.length && <p>No saved agents. Create a profile below.</p>}
       <p>
         A role, method, reference knowledge and model for each kind of work.
         These settings do not grant source access. Editing a profile holds
@@ -218,6 +271,7 @@ export function Agents({
         </label>
       )}
       <button
+        disabled={busy}
         onClick={() =>
           void action("/v1/agents/profiles", {
             ...form,
@@ -231,30 +285,35 @@ export function Agents({
       </button>
       <h3>Workflow assignments</h3>
       <p>
-        Existing workflow identifiers: local-tasks, investor-research,
-        crm-project-work, qualification-research, directory-evidence,
-        central-workflows, saved-investor-evidence, recurring-work. Assignments
-        apply on the next model pin; changed profiles hold in-flight reasoning.
-        OpenRouter is blocked for these source workflows.
-      </p>
-      <h3>Queue a specialist draft</h3>
-      <p>
-        Drafts use supplied knowledge and the selected model. They cannot
-        browse, change CRM records or mark source tasks complete. Existing
-        source workflows keep their reviewed adapters and permissions.
+        Assignments take effect the next time a workflow selects its model.
+        Editing a profile puts work in progress on hold. These workflows cannot
+        use OpenRouter.
       </p>
       <label>
         Workflow identifier
-        <input value={workflow} onChange={(e) => setWorkflow(e.target.value)} />
+        <select value={workflow} onChange={(e) => setWorkflow(e.target.value)}>
+          <option value="">Choose a workflow</option>
+          {Object.entries(workflows).map(([id, label]) => (
+            <option key={id} value={id}>
+              {label}
+            </option>
+          ))}
+        </select>
       </label>
       <button
-        disabled={!selected || !workflow}
+        disabled={busy || !selected || !workflow}
         onClick={() =>
           void action("/v1/agents/bindings", { workflow, profile: selected })
         }
       >
         Assign selected agent to workflow
       </button>
+      <h3>Queue a specialist draft</h3>
+      <p>
+        Drafts use supplied knowledge and the selected model. They cannot
+        browse, change CRM records or mark source tasks complete. Existing
+        source workflows keep their reviewed adapters and permissions.
+      </p>
       <label>
         Task instructions
         <textarea
@@ -264,14 +323,16 @@ export function Agents({
       </label>
       <button
         disabled={
+          busy ||
           !workflow ||
           !instruction ||
           (!!cloudPreview && (!cloudConsent || !data?.openRouter.enabled))
         }
-        onClick={() => void queueDraft()}
+        onClick={() => void runAction(queueDraft, "Adding draft to the queue…")}
       >
         Add to queue
       </button>
+      {!data.drafts.length && <p>No specialist drafts yet.</p>}
       {data?.drafts.map((d: any) => (
         <details key={d.id}>
           <summary>
@@ -315,7 +376,7 @@ export function Agents({
         />
       </label>
       <button
-        disabled={!cloudKey}
+        disabled={busy || !cloudKey}
         onClick={() => {
           const apiKey = cloudKey;
           setCloudKey("");
@@ -330,7 +391,7 @@ export function Agents({
           : "No key saved."}
       </p>
       <button
-        disabled={!data?.openRouter.hasKey}
+        disabled={busy || !data?.openRouter.hasKey}
         onClick={() => void action("/v1/agents/cloud/check", {})}
       >
         Check free access
@@ -338,7 +399,7 @@ export function Agents({
       <p>{data?.openRouter.lastCheck?.reason}</p>
       <button
         disabled={
-          !data?.openRouter.lastCheck?.ready || data?.openRouter.enabled
+          busy || !data?.openRouter.lastCheck?.ready || data?.openRouter.enabled
         }
         onClick={() =>
           void action("/v1/agents/cloud/enable", { confirmed: true })
@@ -347,7 +408,7 @@ export function Agents({
         Enable free specialist drafts
       </button>
       <button
-        disabled={!data?.openRouter.enabled}
+        disabled={busy || !data?.openRouter.enabled}
         onClick={() => void action("/v1/agents/cloud/disable", {})}
       >
         Disable cloud access

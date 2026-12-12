@@ -1,3 +1,10 @@
+import {
+  pages,
+  pageFor,
+  readRoute,
+  type Page,
+  type Route,
+} from "./navigation.js";
 import { UpdateNotice } from "./update-notice.js";
 import { ResearchActivity } from "./research-activity.js";
 import { WorkflowWorkspace } from "./workflow-workspace.js";
@@ -106,6 +113,8 @@ const explanations: Record<string, string> = {
     "This code could not open the workspace. Copy the code from the Bittrees AI menu on this Mac. If it still fails, quit and reopen Bittrees AI to get a fresh code.",
   FORBIDDEN: "This request is not permitted.",
   INVALID_INPUT: "Check your entries and try again.",
+  INTERNAL:
+    "The companion could not confirm the request. Check the current state before trying again.",
   INVALID_OUTPUT:
     "The model’s answer did not meet the required format or evidence rules. Start a fresh draft with another model or a revised request.",
 };
@@ -122,22 +131,42 @@ function App() {
     ...defaultProfileFields,
   });
   const checkedProfile = readProfileFields(profileFields);
-  const workflowSetup = new URLSearchParams(location.search).has(
-    "workflow-setup",
-  );
+  const [route, setRoute] = useState(() => readRoute(location));
+  const currentPage = pageFor(route);
+  const page = pages[currentPage];
+  const heading = useRef<HTMLHeadingElement>(null);
+  function navigate(next: Route) {
+    if (location.hash !== "#" + next)
+      history.pushState(history.state, "", "#" + next);
+    setRoute(next);
+  }
+  useEffect(() => {
+    if (!location.hash)
+      history.replaceState(history.state, "", "#" + readRoute(location));
+    const restore = () => setRoute(readRoute(location));
+    window.addEventListener("popstate", restore);
+    window.addEventListener("hashchange", restore);
+    return () => {
+      window.removeEventListener("popstate", restore);
+      window.removeEventListener("hashchange", restore);
+    };
+  }, []);
   const [paired, setPaired] = useState(false),
-    [page, setPage] = useState(workflowSetup ? "Workflows" : "Tasks"),
     [actionError, setError] = useState(""),
     [refreshError, setRefreshError] = useState({ code: "", dismissed: false }),
-    [busy, setBusy] = useState(false),
+    [activity, setActivity] = useState(""),
     [code, setCode] = useState("");
+  const busy = !!activity;
+  useEffect(() => {
+    if (paired) heading.current?.focus();
+  }, [route, paired]);
   const error =
     actionError || (refreshError.dismissed ? "" : refreshError.code);
   const recoveryPage =
     error === "CONNECTION_REQUIRED" || error === "CONNECTION_EXPIRED"
-      ? "Connections"
+      ? "connections"
       : error === "MODEL_UNAVAILABLE"
-        ? "Models"
+        ? "models"
         : null;
   function dismissError() {
     setError("");
@@ -165,11 +194,12 @@ function App() {
       const draft = [prompt, evidence].filter(Boolean).join("\n\n");
       if (draft.length > 32000) return;
       setPrompt(draft);
-      setPage("Tasks");
+      navigate("tasks");
       event.preventDefault(); // Acknowledge insertion to the native window.
     }
     window.addEventListener("bittrees-mcp-draft", appendMcpResult);
-    return () => window.removeEventListener("bittrees-mcp-draft", appendMcpResult);
+    return () =>
+      window.removeEventListener("bittrees-mcp-draft", appendMcpResult);
   }, [paired, busy, prompt]);
   const epoch = useRef(0);
   const backupUrl = useRef<string | null>(null);
@@ -195,7 +225,7 @@ function App() {
     requests.current!.invalidate();
     requests.current = workspaceApi(transport);
     setRefreshError({ code: "", dismissed: false });
-    setBusy(false);
+    setActivity("");
   }
   function clear() {
     resetRequests();
@@ -287,16 +317,16 @@ function App() {
       previous.code === code ? previous : { code, dismissed: false },
     );
   }
-  async function action(fn: () => Promise<void>) {
+  async function action(fn: () => Promise<void>, message = "Working…") {
     const version = epoch.current;
-    setBusy(true);
+    setActivity(message);
     setError("");
     try {
       await fn();
     } catch (e) {
       if (version === epoch.current) fail(e);
     } finally {
-      if (version === epoch.current) setBusy(false);
+      if (version === epoch.current) setActivity("");
     }
   }
   useEffect(() => {
@@ -358,38 +388,34 @@ function App() {
         </a>
         <p className="local">On this Mac</p>
         <nav aria-label="Main">
-          {[
-            "Tasks",
-            "Work activity",
-            "Workflows",
-            "Inbox",
-            "Memory",
-            "Models",
-            "Device",
-            "Connections",
-          ].map((name) => (
+          {(Object.keys(pages) as Page[]).map((id) => (
             <button
-              key={name}
-              aria-current={page === name ? "page" : undefined}
+              key={id}
+              aria-current={currentPage === id ? "page" : undefined}
               onClick={() => {
-                setPage(name);
+                navigate(id);
                 dismissError();
               }}
             >
-              {name}
+              {pages[id]}
             </button>
           ))}
         </nav>
+        <span aria-live="polite" aria-atomic="true">
+          {activity}
+        </span>
         <p className="privacy">
           Your work stays here.
           <br />
           Remote access is not enabled.
         </p>
       </aside>
-      <main>
+      <main aria-busy={busy}>
         <header>
           <div>
-            <h1>{paired ? page : "Your local workspace"}</h1>
+            <h1 ref={heading} tabIndex={-1}>
+              {paired ? page : "Your local workspace"}
+            </h1>
             <p>Bittrees AI companion</p>
           </div>
           {paired && (
@@ -407,7 +433,7 @@ function App() {
         </header>
         {paired && <UpdateNotice api={api} />}
         {error && (
-          <div className="error" role="alert" aria-live="polite">
+          <div className="error" role="alert">
             <span>
               {explanations[error] ??
                 "Could not complete the request. Check that the companion is running and try again."}
@@ -417,10 +443,10 @@ function App() {
                 <button
                   onClick={() => {
                     dismissError();
-                    setPage(recoveryPage);
+                    navigate(recoveryPage);
                   }}
                 >
-                  Open {recoveryPage}
+                  Open {pages[recoveryPage]}
                 </button>
               )}
               {error === "LOCAL_UNAVAILABLE" && (
@@ -507,12 +533,12 @@ function App() {
           <React.Fragment key={epoch.current}>
             {page === "Work activity" && (
               <>
-                <button onClick={() => setPage("Workflows")}>
+                <button onClick={() => navigate("workflows")}>
                   Manage workflows
                 </button>
                 <ResearchActivity
                   api={api}
-                  onConnections={() => setPage("Connections")}
+                  onConnections={() => navigate("connections")}
                 />
               </>
             )}
@@ -819,7 +845,7 @@ function App() {
                                 );
                                 setCandidate("");
                                 await refresh();
-                                setPage("Memory");
+                                navigate("memory");
                               })
                             }
                           >
@@ -1109,26 +1135,34 @@ function App() {
             </div>
             {page === "Workflows" && (
               <WorkflowWorkspace
-                initialView={workflowSetup ? "permissions" : undefined}
+                route={route}
+                navigate={(next) => {
+                  dismissError();
+                  navigate(next);
+                }}
+                busy={busy}
+                runAction={action}
                 api={api}
                 profiles={profiles}
                 onError={fail}
-                onActivity={() => setPage("Work activity")}
+                onActivity={() => navigate("work-activity")}
                 onTask={(id) => {
                   setSelected(id);
-                  setPage("Tasks");
+                  navigate("tasks");
                   void refresh().catch(fail);
                 }}
               />
             )}
             {page === "Connections" && (
               <Connections
+                rolesOpen={route === "connections/roles"}
+                navigate={navigate}
                 api={api}
                 onError={fail}
                 profiles={profiles}
                 onCreated={(id) => {
                   setSelected(id);
-                  setPage("Tasks");
+                  navigate("tasks");
                   void refresh().catch(fail);
                 }}
               />

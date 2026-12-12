@@ -19,16 +19,24 @@ export function WorkTools(props: {
   profiles: { id: string; model: string }[];
   onCreated: (id: string) => void;
   onCentral?: () => void;
+  crmDrafts: boolean;
+  onCrmDrafts: (open: boolean) => void;
 }) {
   const workflowId = useId();
-  const [tool, setTool] = useState("");
+  const [selection, setSelection] = useState("");
+  const tool = props.crmDrafts ? "crm" : selection;
   return (
     <section aria-label="Work controls">
       <label htmlFor={workflowId}>Workflow</label>
       <select
         id={workflowId}
         value={tool}
-        onChange={(e) => setTool(e.target.value)}
+        onChange={(e) => {
+          const next = e.target.value;
+          if (next !== "crm") setSelection(next);
+          if (props.crmDrafts || next === "crm")
+            props.onCrmDrafts(next === "crm");
+        }}
       >
         <option value="">Choose a workflow</option>
         <option value="central">Bittrees Workflows setup</option>

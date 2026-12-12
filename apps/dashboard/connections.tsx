@@ -46,6 +46,7 @@ function connectionState(data: any): ConnectionState {
   return data?.connection ? "Connected" : "Not connected";
 }
 
+type Navigate = (route: "connections" | "connections/roles") => void;
 function ConnectionStatusIndex({ api }: { api: Api }) {
   const [states, setStates] = useState<Record<string, ConnectionState | null>>(
     {},
@@ -101,8 +102,13 @@ function ConnectionStatusIndex({ api }: { api: Api }) {
           return (
             <li key={item.slug} className="connection-status-row">
               <a
-                href={`#connection-${item.slug}`}
+                href={
+                  item.slug === "roles"
+                    ? "#connections/roles"
+                    : `#connection-${item.slug}`
+                }
                 onClick={() => {
+                  if (item.slug === "roles") return;
                   const section = document.getElementById(
                     `connection-${item.slug}`,
                   );
@@ -359,6 +365,8 @@ function ConnectionCard({
 }
 
 export function Connections(props: {
+  rolesOpen: boolean;
+  navigate: Navigate;
   api: Api;
   onError: (e: unknown) => void;
   profiles: { id: string; model: string }[];
@@ -394,6 +402,10 @@ export function Connections(props: {
       </ConnectionSection>
       <ConnectionSection
         id="connection-roles"
+        expanded={props.rolesOpen}
+        onExpand={(open) =>
+          props.navigate(open ? "connections/roles" : "connections")
+        }
         title="Roles"
         description="Roles: read-only own-access observations; optional own-policy records."
       >
@@ -440,33 +452,42 @@ function ConnectionSection({
   title,
   description,
   children,
+  expanded,
+  onExpand,
 }: {
+  expanded?: boolean;
+  onExpand?: (open: boolean) => void;
   id: string;
   title: string;
   description: string;
   children: React.ReactNode;
 }) {
-  const [open, setOpen] = useState(
+  const [localOpen, setOpen] = useState(
     () => typeof window !== "undefined" && window.location.hash === `#${id}`,
   );
+  const open = expanded ?? localOpen;
   const [everOpened, setEverOpened] = useState(open);
   useEffect(() => {
     if (open) setEverOpened(true);
   }, [open]);
   useEffect(() => {
+    if (expanded !== undefined) return;
     const openFromHash = () => {
       if (window.location.hash === `#${id}`) setOpen(true);
     };
     window.addEventListener("hashchange", openFromHash);
     openFromHash();
     return () => window.removeEventListener("hashchange", openFromHash);
-  }, [id]);
+  }, [id, expanded]);
   return (
     <details
       id={id}
       className="card connection-section"
       open={open}
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onToggle={(e) => {
+        if (e.currentTarget.open !== open)
+          (onExpand ?? setOpen)(e.currentTarget.open);
+      }}
     >
       <summary>{title}</summary>
       <p className="connection-section-description">{description}</p>

@@ -1,11 +1,16 @@
 import { Agents } from "./agents.js";
 import { RecurringWork } from "./recurring.js";
-import React, { useState } from "react";
+import React from "react";
+import type { Route } from "./navigation.js";
+import { CentralWorkflows } from "./central-workflows.js";
 import { Templates } from "./templates.js";
 import { WorkTools } from "./work-tools.js";
 import { Workflows } from "./workflows.js";
 export function WorkflowWorkspace(props: {
-  initialView?: "permissions";
+  route: Route;
+  navigate: (route: Route) => void;
+  busy: boolean;
+  runAction: (fn: () => Promise<void>, message: string) => Promise<void>;
   api: (
     path: string,
     method?: string,
@@ -17,7 +22,7 @@ export function WorkflowWorkspace(props: {
   onTask: (id: string) => void;
   onActivity: () => void;
 }) {
-  const [view, setView] = useState<string>(props.initialView ?? "sequences");
+  const view = props.route === "crm/drafts" ? "workflows" : props.route;
   return (
     <section className="content" aria-label="Workflows">
       <h2>Workflows</h2>
@@ -28,24 +33,25 @@ export function WorkflowWorkspace(props: {
       <nav aria-label="Workflow views">
         {(
           [
-            ["sequences", "Task sequences"],
-            ["agents", "Task queue & agents"],
-            ["instructions", "Saved instructions"],
-            ["recurring", "Recurring work"],
-            ["permissions", "Bittrees Workflows"],
+            ["workflows", "Task sequences"],
+            ["workflows/agents", "Task queue & agents"],
+            ["workflows/instructions", "Saved instructions"],
+            ["workflows/recurring", "Recurring work"],
+            ["workflows/setup", "Bittrees Workflows"],
+            ["workflows/central", "Central workflow status"],
           ] as const
         ).map(([id, label]) => (
           <button
             key={id}
             aria-current={view === id ? "page" : undefined}
-            onClick={() => setView(id)}
+            onClick={() => props.navigate(id)}
           >
             {label}
           </button>
         ))}
         <button onClick={props.onActivity}>View work activity</button>
       </nav>
-      {view === "sequences" && (
+      {view === "workflows" && (
         <>
           <p>
             Existing workflows control research, evidence checks, CRM work and
@@ -55,14 +61,27 @@ export function WorkflowWorkspace(props: {
           <WorkTools
             {...props}
             onCreated={props.onTask}
-            onCentral={() => setView("permissions")}
+            onCentral={() => props.navigate("workflows/setup")}
+            crmDrafts={props.route === "crm/drafts"}
+            onCrmDrafts={(open) =>
+              props.navigate(open ? "crm/drafts" : "workflows")
+            }
           />
         </>
       )}
-      {view === "agents" && <Agents api={props.api} models={props.profiles} />}
-      {view === "instructions" && <Templates {...props} />}
-      {view === "recurring" && <RecurringWork api={props.api} />}
-      {view === "permissions" && <Workflows api={props.api} />}
+      {view === "workflows/agents" && (
+        <Agents
+          api={props.api}
+          models={props.profiles}
+          busy={props.busy}
+          runAction={props.runAction}
+          onError={props.onError}
+        />
+      )}
+      {view === "workflows/central" && <CentralWorkflows api={props.api} />}
+      {view === "workflows/instructions" && <Templates {...props} />}
+      {view === "workflows/recurring" && <RecurringWork api={props.api} />}
+      {view === "workflows/setup" && <Workflows api={props.api} />}
     </section>
   );
 }
