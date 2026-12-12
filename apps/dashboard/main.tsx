@@ -5,6 +5,7 @@ import {
   type Page,
   type Route,
 } from "./navigation.js";
+import { productLinks } from "./product-links.js";
 import { UpdateNotice } from "./update-notice.js";
 import { ResearchActivity } from "./research-activity.js";
 import { WorkflowWorkspace } from "./workflow-workspace.js";
@@ -387,6 +388,22 @@ function App() {
           <span className="mark">b</span>Bittrees <strong>AI</strong>
         </a>
         <p className="local">On this Mac</p>
+        <details className="product-switcher">
+          <summary>Bittrees</summary>
+          <nav aria-label="Bittrees products">
+            {productLinks("ai").map(({ id, label, url, current }) =>
+              current ? (
+                <span key={id} aria-current="page">
+                  {label} <span aria-hidden="true">✓</span>
+                </span>
+              ) : (
+                <a key={id} href={url} target="_blank" rel="noreferrer">
+                  {label} <span aria-hidden="true">↗</span>
+                </a>
+              ),
+            )}
+          </nav>
+        </details>
         <nav aria-label="Main">
           {(Object.keys(pages) as Page[]).map((id) => (
             <button

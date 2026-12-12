@@ -6,6 +6,29 @@ import { randomBytes } from "node:crypto";
 import { Store } from "../modules/storage/store.js";
 import { Vault } from "../modules/storage/vault.js";
 import { dashboardServer } from "../apps/companion/dashboard-server.js";
+import { isProductUrl, productLinks } from "../apps/dashboard/product-links.js";
+
+test("dashboard product links use exact public URLs and mark only AI current", () => {
+  const links = productLinks("ai");
+  assert.deepEqual(
+    links.map(({ id, label, url, current }) => [id, label, url, current]),
+    [
+      ["roles", "Roles", "https://roles.bittrees.org", false],
+      ["workflows", "Workflows", "https://workflow.bittrees.org", false],
+      ["crm", "CRM", "https://crm.bittrees.org", false],
+      ["ai", "Bittrees AI", "https://ai.bittrees.org", true],
+    ],
+  );
+  assert.throws(() => productLinks("unknown"), RangeError);
+  for (const { url } of links) {
+    assert.ok(isProductUrl(url));
+    for (const suffix of ["/", "/workspace", "?id=1", "#tasks", ".example"])
+      assert.equal(isProductUrl(url + suffix), false);
+  }
+  assert.equal(isProductUrl("https://user@roles.bittrees.org"), false);
+  assert.equal(isProductUrl("https://workflows.bittrees.org"), false);
+});
+
 test("browser pairing is single-use, bounded and origin-protected; locking revokes its session", async () => {
   const store = new Store(":memory:", new Vault(randomBytes(32))),
     server = createServer();

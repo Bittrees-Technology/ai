@@ -71,7 +71,33 @@ aside {
 .local {
   color: #47666e;
   font-size: 13px;
-  margin: 15px 0 35px;
+  margin: 15px 0 0;
+}
+.product-switcher {
+  margin: 10px 0;
+  border-bottom: 1px solid #aabec5;
+}
+.product-switcher summary,
+.product-switcher nav > * {
+  padding: 11px 14px;
+  border-radius: 7px;
+}
+.product-switcher summary,
+.product-switcher [aria-current] {
+  font-weight: 700;
+  color: #28685c;
+}
+.product-switcher nav > * {
+  display: flex;
+  justify-content: space-between;
+}
+.product-switcher a {
+  color: inherit;
+  text-decoration: none;
+}
+.product-switcher summary:hover,
+.product-switcher a:hover {
+  background: #e8f0f3;
 }
 nav {
   display: grid;
@@ -418,7 +444,8 @@ summary {
   .privacy {
     display: none;
   }
-  nav {
+  aside > nav,
+  main nav {
     display: flex;
     overflow: auto;
     margin-top: 15px;
