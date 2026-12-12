@@ -95,7 +95,7 @@ export function WorkflowPanel({
       <h3 ref={heading} tabIndex={-1}>
         {title}
       </h3>
-      <div role="status" aria-live="polite">
+      <div aria-live="polite">
         {loading ? (
           <p>Loading {title}…</p>
         ) : failure ? (

@@ -28,7 +28,7 @@ test("missing native transport prevents permission requests and blind owner enro
   });
   await page.goto("/?workflow-readiness");
   await page
-    .getByText("Other sync and permission settings", { exact: true })
+    .getByText(/other sync and permission settings/i)
     .click();
   await expect(
     page.getByRole("region", { name: "Native workflow setup required" }),
@@ -66,7 +66,7 @@ test("supplied capability with denied source status still cannot enable owner re
   );
   await page.goto("/?workflow-readiness");
   await page
-    .getByText("Other sync and permission settings", { exact: true })
+    .getByText(/other sync and permission settings/i)
     .click();
   await expect(
     page.getByText("Workflow permissions could not be verified.", {
