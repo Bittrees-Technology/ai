@@ -18,7 +18,10 @@ const metadata = (productName = "Example Miner 200TH") => ({
   productName,
   homepage: "https://vendor.example/",
   approvedHosts: ["vendor.example"],
-  unresolved: ["Dealer terms and actual stock"],
+  unresolved: [
+    "Dealer terms and actual stock",
+    "Shipping Nevada and Portugal, taxes and warranty",
+  ],
   acceptance: ["Exact product identity and public price/spec evidence"],
 });
 const product =
@@ -46,7 +49,7 @@ async function pages(options: { product?: string; policy?: boolean } = {}) {
   const calls: string[] = [];
   const reader = new VendorReview(
     async (url, hosts) => {
-      assert.deepEqual(hosts, ["vendor.example"]);
+      assert.deepEqual(hosts, ["vendor.example", "www.vendor.example"]);
       calls.push(url);
       if (url.endsWith("/"))
         return {
@@ -155,9 +158,24 @@ test("exact contiguous quotes are required and invented or mislabelled model out
   }
 });
 test("missing product and missing price/spec evidence cannot complete a review", async () => {
-  await assert.rejects(
-    pages({ product: "Different Miner 100TH Price USD 5." }),
-    /Product page not found/,
+  const wrong = await pages({ product: "Different Miner 100TH Price USD 5." });
+  assert.throws(
+    () =>
+      renderVendorReview(
+        {
+          excerpts: [
+            {
+              field: "productIdentity",
+              sourceId: "vendor-2",
+              quote: "Different Miner 100TH",
+            },
+            { field: "price", sourceId: "vendor-2", quote: "Price USD 5." },
+          ],
+        },
+        metadata(),
+        wrong.evidence,
+      ),
+    /identity/,
   );
   const { evidence } = await pages({
     product: "Example Miner 200TH. Coming soon.",
@@ -252,10 +270,7 @@ test("unapproved, private, authenticated and search hosts cannot enter metadata 
     text: product,
     links: [],
   }));
-  await assert.rejects(
-    changed.sources(metadata(), signal()),
-    /Product page not found/,
-  );
+  await assert.rejects(changed.sources(metadata(), signal()), /blocked/);
 });
 test("vendor public transport refuses redirects before any second request and pins public DNS", async () => {
   let requests = 0;
@@ -325,10 +340,7 @@ test("eight-page, one-MB and ten-minute bounds fail closed", async () => {
     text: product + "x".repeat(1_000_000),
     links: [],
   }));
-  await assert.rejects(
-    large.sources(metadata(), signal()),
-    /Product page not found/,
-  );
+  await assert.rejects(large.sources(metadata(), signal()), /size/);
   let now = 0;
   const slow = new VendorReview(
     async (url) => {
