@@ -2,6 +2,7 @@ import { Ollama, type PinnedModel } from "../models/ollama.js";
 import { AgentProfiles, type AgentProfile } from "./profiles.js";
 /** Profile selection changes model/instructions only. Source validators and tool authority stay with the workflow. */
 export class ProfiledOllama extends Ollama {
+  private roleModels = new WeakSet<PinnedModel>();
   private snapshots = new WeakMap<
     PinnedModel,
     { profile: AgentProfile; revision: string }
@@ -24,12 +25,19 @@ export class ProfiledOllama extends Ollama {
     if (binding) this.snapshots.set(pinned, this.profiles().snapshot(binding));
     return pinned;
   }
+  override async pinForRole(raw: unknown, signal?: AbortSignal) {
+    const pinned = await super.pin(raw, signal);
+    this.roleModels.add(pinned);
+    return pinned;
+  }
   override async generate(
     model: PinnedModel,
     prompt: string,
     signal?: AbortSignal,
     format?: "json" | Record<string, unknown>,
   ) {
+    if (this.roleModels.has(model))
+      return super.generate(model, prompt, signal, format);
     const snapshot = this.snapshots.get(model);
     const current = this.profiles().bound(this.workflow);
     const verify = () => {

@@ -52,6 +52,7 @@ export class AgentCoordinator {
       queue: this.queue.status(),
       profiles: this.profiles.list(),
       bindings: this.profiles.bindings(),
+      roles: this.profiles.roles(),
       drafts: this.drafts().slice(-100),
       openRouter: this.cloud?.status() ?? {
         enabled: false,
@@ -78,7 +79,11 @@ export class AgentCoordinator {
     if (this.drafts().length >= 1000)
       throw Error("Draft storage full; export before continuing");
     const snapshot = this.profiles.snapshot(
-      this.profiles.resolve(input.workflow, input.agentProfileId),
+      this.profiles.resolve(
+        input.workflow,
+        input.agentProfileId,
+        input.taskKind,
+      ),
     );
     if (
       snapshot.profile.provider === "openrouter" &&
