@@ -515,14 +515,14 @@ for (const encoding of ["identity", "gzip", "br"]) {
 
 test("encoded and decoded body limits, unsupported charset/compression and corrupt data fail closed", async () => {
   for (const [body, headers, failure] of [
-    [Buffer.alloc(1_000_001, 65), {}, "size"],
+    [Buffer.alloc(3_000_001, 65), {}, "size"],
     [
-      gzipSync(Buffer.alloc(1_000_001, 65)),
+      gzipSync(Buffer.alloc(3_000_001, 65)),
       { "content-encoding": "gzip" },
       "size",
     ],
     [
-      brotliCompressSync(Buffer.alloc(1_000_001, 65)),
+      brotliCompressSync(Buffer.alloc(3_000_001, 65)),
       { "content-encoding": "br" },
       "size",
     ],
@@ -537,7 +537,7 @@ test("encoded and decoded body limits, unsupported charset/compression and corru
     const f = fixture(
       { "https://vendor.example/": { body, headers } },
       {},
-      { maxBytes: 2_000_000 },
+      { maxBytes: 4_000_000 },
     );
     await assert.rejects(f.run(), (e: any) => e.code === failure);
   }
@@ -688,7 +688,9 @@ test("unrelated pages still hold for product-not-found; common named entities de
   });
   await assert.rejects(
     f.run(),
-    (e: any) => e.code === "product_not_found" && e.failures.length === 0,
+    (e: any) =>
+      e.code === "product_not_found" &&
+      e.failures.every((f: any) => f.discovery && f.status === 404),
   );
   assert.equal(
     pageText("&eacute; &auml; &micro; &times; &copy; &reg; &lt;literal&gt;"),
@@ -699,7 +701,7 @@ test("unrelated pages still hold for product-not-found; common named entities de
 test("oversized temporary-error bodies retain the HTTP rate-limit/server issue", async () => {
   for (const status of [429, 503, 502]) {
     const f = fixture({
-      "https://vendor.example/": { status, body: Buffer.alloc(1_000_001, 65) },
+      "https://vendor.example/": { status, body: Buffer.alloc(3_000_001, 65) },
     });
     await assert.rejects(
       f.run(),
@@ -707,5 +709,330 @@ test("oversized temporary-error bodies retain the HTTP rate-limit/server issue",
         e.code === (status === 502 ? "server_error" : "rate_limited") &&
         e.failures[0].status === status,
     );
+  }
+});
+
+test("3 MB streamed page boundary; shared compatibility reader still defaults to 1 MB", async () => {
+  const body = product + "x".repeat(3_000_000 - Buffer.byteLength(product));
+  const f = fixture({ "https://vendor.example/": { body } });
+  assert.equal((await f.run()).sources.length, 1);
+  const tooLarge = fixture({ "https://vendor.example/": { body: body + "x" } });
+  await assert.rejects(tooLarge.run(), (e: any) => e.code === "size");
+  const legacy = await publicPageOutcome(
+    "https://vendor.example/",
+    ["vendor.example"],
+    signal(),
+    {},
+    f.transport,
+  );
+  assert.equal(legacy.failure, "size");
+});
+
+const jsonResponse = (value: unknown) => ({
+  body: JSON.stringify(value),
+  headers: { "content-type": "application/json" },
+});
+const xmlResponse = (body: string) => ({
+  body,
+  headers: { "content-type": "application/xml" },
+});
+const shopHome = {
+  body: '<script>Shopify.shop="vendor.example";</script>Welcome',
+};
+const wooHome = {
+  body: '<link href="/wp-content/plugins/woocommerce/style.css">Welcome',
+};
+const shopList = "https://vendor.example/products.json?limit=250&page=1";
+const suggest =
+  "https://vendor.example/search/suggest.json?q=example%20miner%20200%20th&resources[type]=product&resources[limit]=10";
+const wooSearch =
+  "https://vendor.example/wp-json/wc/store/v1/products?search=example%20miner%20200%20th";
+
+test("robots Sitemap and sitemap index locate same-host canonical product HTML only", async () => {
+  const f = fixture({
+    "https://vendor.example/": { body: "Welcome" },
+    "https://vendor.example/robots.txt": {
+      body: "User-agent: *\nSitemap: https://vendor.example/index.xml\n",
+      headers: { "content-type": "text/plain" },
+    },
+    "https://vendor.example/index.xml": xmlResponse(
+      "<sitemapindex><sitemap><loc>https://vendor.example/sitemap_products_1.xml?bad=1</loc></sitemap><sitemap><loc>https://vendor.example/products-map.xml</loc></sitemap></sitemapindex>",
+    ),
+    "https://vendor.example/products-map.xml": xmlResponse(
+      "<urlset><url><loc>https://vendor.example/products/example-miner-200th</loc></url></urlset>",
+    ),
+    "https://vendor.example/products/example-miner-200th": { body: product },
+  });
+  const pages = await f.run();
+  assert.match(note(pages, f.m), /Price/);
+  assert.deepEqual(
+    pages.sources.map((s) => new URL(s.url).pathname),
+    ["/", "/products/example-miner-200th"],
+  );
+  assert.ok(
+    f.calls.findIndex((c) => c.url.endsWith("/index.xml")) <
+      f.calls.findIndex((c) => c.url.endsWith("/sitemap.xml")) ||
+      !f.calls.some((c) => c.url.endsWith("/sitemap.xml")),
+  );
+  assert.ok(f.calls.every((c) => !c.url.includes("bad=1")));
+});
+
+test("sitemap.xml fallback and global 500-entry cap", async () => {
+  const f = fixture({
+    "https://vendor.example/": { body: "Welcome" },
+    "https://vendor.example/sitemap.xml": xmlResponse(
+      `<urlset>${Array.from({ length: 500 }, (_, i) => `<url><loc>https://vendor.example/about/${i}</loc></url>`).join("")}<url><loc>https://vendor.example/products/example-miner-200th</loc></url></urlset>`,
+    ),
+    "https://vendor.example/products/example-miner-200th": { body: product },
+  });
+  await assert.rejects(f.run(), (e: any) => e.code === "product_not_found");
+  assert.ok(!f.calls.some((c) => c.url.includes("/products/")));
+  const found = fixture({
+    "https://vendor.example/": { body: "Welcome" },
+    "https://vendor.example/sitemap.xml": xmlResponse(
+      "<urlset><url><loc>https://vendor.example/products/example-miner-200th</loc></url></urlset>",
+    ),
+    "https://vendor.example/products/example-miner-200th": { body: product },
+  });
+  assert.match(note(await found.run(), found.m), /Price/);
+});
+
+test("Shopify products.json pagination maps handle to HTML; JSON never becomes evidence", async () => {
+  const f = fixture({
+    "https://vendor.example/": shopHome,
+    [shopList]: jsonResponse({
+      products: Array.from({ length: 250 }, (_, i) => ({
+        title: "Other product",
+        handle: `other-${i}`,
+      })),
+    }),
+    "https://vendor.example/products.json?limit=250&page=2": jsonResponse({
+      products: [
+        {
+          title: "Example Miner 200TH",
+          handle: "opaque-handle",
+          variants: [{ price: "1.00" }],
+        },
+      ],
+    }),
+    "https://vendor.example/products/opaque-handle": { body: product },
+  });
+  const pages = await f.run();
+  assert.match(note(pages, f.m), /Price €1999/);
+  assert.ok(pages.sources.every((s) => !/json|\.js$/.test(s.url)));
+  assert.equal(
+    pages.sources.find((s) => s.id === pages.productIds[0])!.url,
+    "https://vendor.example/products/opaque-handle",
+  );
+  assert.ok(f.calls.length <= 12);
+});
+
+test("Shopify fixed suggest and product.js locate canonical HTML and never supply quotes", async () => {
+  const f = fixture({
+    "https://vendor.example/": shopHome,
+    [shopList]: jsonResponse({ products: [] }),
+    [suggest]: jsonResponse({
+      resources: {
+        results: {
+          products: [
+            {
+              title: "Example Miner 200TH",
+              handle: "opaque",
+              url: "/products/opaque",
+            },
+          ],
+        },
+      },
+    }),
+    "https://vendor.example/products/opaque": {
+      body: '<div id="app">Example Miner 200TH</div><script>renderPrice()</script>',
+    },
+    "https://vendor.example/products/opaque.js": jsonResponse({
+      title: "Example Miner 200TH",
+      handle: "opaque",
+      price: 199900,
+    }),
+  });
+  await assert.rejects(
+    f.run(),
+    (e: any) =>
+      e.code === "structured_only_evidence" &&
+      /structured-only evidence/.test(e.message),
+  );
+  assert.ok(f.calls.some((c) => c.url.endsWith("/products/opaque.js")));
+});
+
+test("Woo fixed store search maps permalink to HTML with exact page evidence", async () => {
+  const f = fixture({
+    "https://vendor.example/": wooHome,
+    [wooSearch]: jsonResponse([
+      {
+        name: "Example Miner 200TH",
+        permalink: "https://vendor.example/shop/opaque",
+        prices: { price: "100" },
+      },
+    ]),
+    "https://vendor.example/shop/opaque": { body: product },
+  });
+  const pages = await f.run();
+  assert.match(note(pages, f.m), /Price €1999/);
+  assert.equal(pages.sources[1]!.url, "https://vendor.example/shop/opaque");
+  assert.ok(
+    f.calls.every((c) => !c.url.includes("search=") || c.url === wooSearch),
+  );
+});
+
+test("structured off-host, blocked, auth and external-search results never trigger a request", async () => {
+  const products = [
+    {
+      title: "Example Miner 200TH",
+      handle: "miner",
+      url: "https://evil.example/products/miner",
+    },
+    { title: "Example Miner 200TH", handle: "../../login" },
+    {
+      title: "Example Miner 200TH",
+      handle: "search",
+      url: "https://google.com/search?q=miner",
+    },
+    {
+      title: "Example Miner 200TH",
+      handle: "miner",
+      url: "https://other.example/products/miner",
+    },
+  ];
+  const f = fixture(
+    {
+      "https://vendor.example/": shopHome,
+      [shopList]: jsonResponse({ products }),
+      "https://vendor.example/robots.txt": {
+        body: "Sitemap: https://other.example/map.xml",
+        headers: { "content-type": "text/plain" },
+      },
+      "https://vendor.example/sitemap.xml": xmlResponse(
+        "<urlset><url><loc>https://other.example/products/miner</loc></url><url><loc>https://vendor.example/login</loc></url><url><loc>https://google.com/search</loc></url></urlset>",
+      ),
+    },
+    { approvedHosts: ["vendor.example", "other.example"] },
+  );
+  await assert.rejects(f.run(), (e: any) => e.code === "product_not_found");
+  assert.ok(f.calls.every((c) => new URL(c.url).hostname === "vendor.example"));
+  assert.ok(f.calls.every((c) => !/\/login|\/products\/miner/.test(c.url)));
+  const unknown = fixture({
+    "https://vendor.example/": home([
+      "/search?q=miner",
+      "https://bing.com/search?q=miner",
+    ]),
+  });
+  await assert.rejects(unknown.run());
+  assert.ok(
+    unknown.calls.every((c) => !/search|products\.json|wp-json/.test(c.url)),
+  );
+});
+
+test("structured discovery redirects cannot escape the fixed endpoint", async () => {
+  const f = fixture({
+    "https://vendor.example/": wooHome,
+    [wooSearch]: {
+      status: 302,
+      headers: { location: "https://evil.example/" },
+    },
+  });
+  await assert.rejects(f.run());
+  assert.ok(f.calls.every((c) => new URL(c.url).hostname === "vendor.example"));
+});
+
+test("quote/source attribution has its own issue; curly punctuation folds without fuzzy matching", async () => {
+  const f = fixture(
+    {
+      "https://vendor.example/": {
+        body: "Example Miner 200TH — “Ice Angel” Edition. Price €1999.",
+      },
+    },
+    { productName: 'Example Miner 200TH - "Ice Angel" Edition' },
+  );
+  const pages = await f.run();
+  assert.match(
+    note(pages, f.m, "vendor-1", 'Example Miner 200TH - "Ice Angel" Edition'),
+    /— “Ice Angel”/,
+  );
+  pages.sources.push({
+    id: "other",
+    url: "https://vendor.example/products/other",
+    text: "Other unique quotation",
+    retrievedAt: "now",
+  });
+  for (const id of ["vendor-1", "missing"]) {
+    assert.throws(
+      () =>
+        renderVendorReview(
+          {
+            excerpts: [
+              {
+                field: "productIdentity",
+                sourceId: id,
+                quote: "Other unique quotation",
+              },
+            ],
+          },
+          f.m,
+          pages,
+        ),
+      /quote\/source mismatch/,
+    );
+  }
+  assert.throws(
+    () =>
+      note(pages, f.m, "vendor-1", 'example Miner 200TH - "Ice Angel" Edition'),
+    /did not match/,
+  );
+  const context = vendorContext(pages, 1000, f.m);
+  assert.equal(context[0]!.sourceNumber, 1);
+  assert.equal(context[0]!.id, "vendor-1");
+});
+
+test("quotes accept 300 characters and reject 301", async () => {
+  const { vendorAnswerSchema } =
+    await import("../modules/research/vendor-review.js");
+  const answer = (n: number) => ({
+    excerpts: [
+      { field: "productIdentity", sourceId: "vendor-1", quote: "x".repeat(n) },
+    ],
+  });
+  assert.ok(vendorAnswerSchema.safeParse(answer(300)).success);
+  assert.ok(!vendorAnswerSchema.safeParse(answer(301)).success);
+});
+
+test("Shopify partition sitemap queries are bounded locators, not arbitrary searches", async () => {
+  const f = fixture({
+    "https://vendor.example/": { body: "Welcome" },
+    "https://vendor.example/sitemap.xml": xmlResponse(
+      "<sitemapindex><sitemap><loc>https://vendor.example/sitemap_products_1.xml?from=1&amp;to=250</loc></sitemap></sitemapindex>",
+    ),
+    "https://vendor.example/sitemap_products_1.xml?from=1&to=250": xmlResponse(
+      "<urlset><url><loc>https://vendor.example/products/example-miner-200th</loc></url></urlset>",
+    ),
+    "https://vendor.example/products/example-miner-200th": { body: product },
+  });
+  assert.match(note(await f.run(), f.m), /Price/);
+});
+
+test("structured-only hold requires a readable HTML page; fetch size/blocked reasons survive", async () => {
+  for (const [response, code] of [
+    [{ body: "x".repeat(3_000_001) }, "size"],
+    [{ status: 403 }, "http"],
+    [
+      { body: "<script>renderProductAndPrice()</script>" },
+      "structured_only_evidence",
+    ],
+  ] as const) {
+    const f = fixture({
+      "https://vendor.example/": shopHome,
+      [shopList]: jsonResponse({
+        products: [{ title: "Example Miner 200TH", handle: "opaque" }],
+      }),
+      "https://vendor.example/products/opaque": response,
+    });
+    await assert.rejects(f.run(), (e: any) => e.code === code);
   }
 });

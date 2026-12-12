@@ -53,8 +53,14 @@ export function pageText(html: string) {
     .trim();
 }
 const publicTransport = { lookup, get };
-export const PUBLIC_PAGE_MAX_BYTES = 1_000_000;
-export type PublicPage = { url: string; text: string; links: string[] };
+export const PUBLIC_PAGE_MAX_BYTES = 3_000_000;
+const DEFAULT_PAGE_MAX_BYTES = 1_000_000;
+export type PublicPage = {
+  url: string;
+  text: string;
+  links: string[];
+  platform?: "shopify" | "woocommerce";
+};
 export type FetchFailure =
   | "blocked"
   | "redirect"
@@ -74,6 +80,8 @@ export type FetchOutcome = {
   finalUrl: string;
 } & ({ failure: null; page: PublicPage } | { failure: FetchFailure });
 export type PageOptions = {
+  /** Raw bounded JSON/XML/text for discovery only; never quote evidence. */
+  discovery?: boolean;
   maxRedirects?: number;
   maxBytes?: number;
   linkPaths?: RegExp;
@@ -103,7 +111,7 @@ export async function publicPageOutcome(
   });
   const maxBytes = Math.max(
     1,
-    Math.min(PUBLIC_PAGE_MAX_BYTES, options.maxBytes ?? PUBLIC_PAGE_MAX_BYTES),
+    Math.min(PUBLIC_PAGE_MAX_BYTES, options.maxBytes ?? DEFAULT_PAGE_MAX_BYTES),
   );
   const validate = (raw: string) => {
     const url = sourceURL(raw, hosts);
@@ -150,7 +158,9 @@ export async function publicPageOutcome(
             agent: false,
             headers: {
               "User-Agent": "BittreesResearch/1.0 (public investor research)",
-              Accept: "text/html,text/plain",
+              Accept: options.discovery
+                ? "application/json,application/xml,text/xml,text/plain"
+                : "text/html,text/plain",
               "Accept-Encoding": "identity",
             },
             lookup: ((_host: any, opts: any, cb: any) =>
@@ -226,7 +236,13 @@ export async function publicPageOutcome(
     if (status === 429 || status === 503) return fail("rate_limited");
     if (status! >= 500) return fail("server_error");
     if (status !== 200) return fail("http");
-    if (!/^text\/(html|plain)(?:;|$)/i.test(response.type))
+    if (
+      !(
+        options.discovery
+          ? /^(?:application\/(?:json|xml)|text\/(?:xml|plain))(?:;|$)/i
+          : /^text\/(html|plain)(?:;|$)/i
+      ).test(response.type)
+    )
       return fail("unsupported");
     let html: string;
     try {
@@ -253,6 +269,22 @@ export async function publicPageOutcome(
           : "encoding",
       );
     }
+    if (options.discovery)
+      return {
+        status,
+        retryAfter,
+        finalUrl: url.href,
+        failure: null,
+        page: { url: url.href, text: html, links: [] },
+      };
+    const platform =
+      /cdn\.shopify\.com|\bShopify\.(?:shop|routes)|name=["']shopify/i.test(
+        html,
+      )
+        ? ("shopify" as const)
+        : /woocommerce|wp-content\/plugins\/woo|wp-json\/wc\/store/i.test(html)
+          ? ("woocommerce" as const)
+          : undefined;
     const links = [...html.matchAll(/href\s*=\s*["']([^"'#]+)["']/gi)].flatMap(
       (m) => {
         try {
@@ -273,6 +305,7 @@ export async function publicPageOutcome(
       page: {
         url: url.href,
         text: pageText(html),
+        ...(platform ? { platform } : {}),
         links: [...new Set(links)].slice(0, options.maxLinks ?? 30),
       },
     };

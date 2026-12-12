@@ -475,7 +475,13 @@ test("a memory failure leaves task and profile updates, selection and list posit
   await expect(list).toContainText("New arrival");
   await expect(profile).toContainText("Updated");
   await expect(profile).toHaveValue("other");
-  await expect(page.locator(".detail")).toContainText("Second synthetic task");
+  await expect(
+    page
+      .locator(".detail")
+      .filter({
+        has: page.getByRole("heading", { name: "Task detail", exact: true }),
+      }),
+  ).toContainText("Second synthetic task");
   expect(await list.evaluate((element) => element.scrollTop)).toBe(100);
   await expect(banner.getByRole("button", { name: "Retry" })).toBeVisible();
   await banner.getByRole("button", { name: "Dismiss" }).click();
@@ -626,9 +632,13 @@ test("agents constrain workflow IDs and announce a pending assignment once", asy
   await expect(live).toHaveText("Updating task queue and agents…");
   await expect(page.getByRole("status")).toHaveCount(0);
   await pending!.fulfill({ status: 400, json: { error: "INVALID_INPUT" } });
-  await expect(page.getByRole("alert")).toHaveText(
-    "Check your entries and try again.",
-  );
+  const alert = page.getByRole("alert");
+  await expect(
+    alert.getByText("Check your entries and try again.", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    alert.getByRole("button", { name: "Dismiss", exact: true }),
+  ).toBeVisible();
   await expect(page.locator("main")).toHaveAttribute("aria-busy", "false");
   await expect(live).toBeEmpty();
 });
