@@ -541,7 +541,10 @@ test("encoded and decoded body limits, unsupported charset/compression and corru
     );
     await assert.rejects(f.run(), (e: any) => e.code === failure);
   }
-  assert.equal(pageText("&amp;euro; &#xD800;"), "&euro; �");
+  assert.equal(
+    pageText("&amp;euro; &#xD800; &constructor; &toString; &apos; &AMP;"),
+    "&euro; � &constructor; &toString; ' &",
+  );
 });
 
 test("candidate paths never bypass identity, same-page price/spec, or exact contiguous quotes", async () => {
@@ -691,4 +694,18 @@ test("unrelated pages still hold for product-not-found; common named entities de
     pageText("&eacute; &auml; &micro; &times; &copy; &reg; &lt;literal&gt;"),
     "é ä µ × © ® <literal>",
   );
+});
+
+test("oversized temporary-error bodies retain the HTTP rate-limit/server issue", async () => {
+  for (const status of [429, 503, 502]) {
+    const f = fixture({
+      "https://vendor.example/": { status, body: Buffer.alloc(1_000_001, 65) },
+    });
+    await assert.rejects(
+      f.run(),
+      (e: any) =>
+        e.code === (status === 502 ? "server_error" : "rate_limited") &&
+        e.failures[0].status === status,
+    );
+  }
 });

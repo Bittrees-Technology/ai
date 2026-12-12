@@ -34,7 +34,8 @@ export function sourceURL(value: string, hosts: string[]) {
 // One pass: an encoded ampersand never causes a second entity expansion.
 export const decode = (s: string) =>
   s.replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]+);/gi, (whole, name: string) => {
-    if (!name.startsWith("#")) return entities[name] ?? whole;
+    if (!name.startsWith("#"))
+      return Object.hasOwn(entities, name) ? entities[name]! : whole;
     const c = /^#x/i.test(name)
       ? parseInt(name.slice(2), 16)
       : Number(name.slice(1));
@@ -202,9 +203,13 @@ export async function publicPageOutcome(
       return fail(
         signal.aborted
           ? "timeout"
-          : error instanceof Error && error.message === "size"
-            ? "size"
-            : "network",
+          : status === 429 || status === 503
+            ? "rate_limited"
+            : status !== null && status >= 500
+              ? "server_error"
+              : error instanceof Error && error.message === "size"
+                ? "size"
+                : "network",
       );
     }
     if ([301, 302, 303, 307, 308].includes(status!)) {

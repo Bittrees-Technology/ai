@@ -1,5 +1,10 @@
 // HTML 4 named character references (including Latin-1, punctuation and symbols).
 export const htmlEntities: Record<string, string> = {
+  apos: "'",
+  AMP: "&",
+  QUOT: '"',
+  LT: "<",
+  GT: ">",
   AElig: "Æ",
   Aacute: "Á",
   Acirc: "Â",
