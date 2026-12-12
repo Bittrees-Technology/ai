@@ -1,4 +1,5 @@
 import { RoleRoutingError } from "../../modules/agents/profiles.js";
+import { connectionCreate } from "../../modules/agents/connection-contract.js";
 import { savedInvestorInput } from "../../modules/workflows/local-investor-review.js";
 import { checkForUpdates } from "./updates.js";
 import type { QualificationResearch } from "../../modules/research/qualification.js";
@@ -913,21 +914,23 @@ export function localApi({
           agents.profiles.enableRole(req.params.slug, action === "enable"),
         );
       });
-    app.post("/v1/agents/cloud/key", (req, res) => {
-      if (!agents.cloud) throw Error("Cloud unavailable");
-      res.json(agents.cloud.install(req.body));
+    app.get("/v1/agents/connections", (_req, res) => {
+      res.json(agents.cloud?.status() ?? { items: [] });
     });
-    app.post("/v1/agents/cloud/check", async (_req, res) => {
+    app.post("/v1/agents/connections", (req, res) => {
       if (!agents.cloud) throw Error("Cloud unavailable");
-      res.json(await agents.cloud.check());
+      const input = connectionCreate.parse(req.body);
+      if (agents.profiles.get(input.profileId).provider !== "openrouter")
+        throw Error("Select an OpenRouter agent profile first");
+      res.status(201).json(agents.cloud.create(input));
     });
-    app.post("/v1/agents/cloud/enable", (req, res) => {
+    app.put("/v1/agents/connections", async (req, res) => {
       if (!agents.cloud) throw Error("Cloud unavailable");
-      res.json(agents.cloud.enable(req.body));
+      res.json(await agents.cloud.update(req.body));
     });
-    app.post("/v1/agents/cloud/disable", (_req, res) => {
+    app.delete("/v1/agents/connections", (req, res) => {
       if (!agents.cloud) throw Error("Cloud unavailable");
-      res.json(agents.cloud.disable());
+      res.json(agents.cloud.delete(req.body));
     });
     app.get("/v1/agents", (_req, res) => res.json(agents.status()));
     app.post("/v1/agents/profiles", (req, res) =>

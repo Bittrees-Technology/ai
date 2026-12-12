@@ -30,6 +30,10 @@ export function Agents({
   const readSequence = useRef(0);
   const [cloudKey, setCloudKey] = useState("");
   const [cloudConsent, setCloudConsent] = useState(false);
+  const [connectionConsent, setConnectionConsent] = useState(false);
+  const [connectionModel, setConnectionModel] = useState("");
+  const [priceCap, setPriceCap] = useState("0");
+  const [exportHash, setExportHash] = useState("");
   const [selected, setSelected] = useState("");
   const empty = () => ({
     id: crypto.randomUUID(),
@@ -77,10 +81,55 @@ export function Agents({
       (selected ||
         data?.bindings.find((b: any) => b.workflow === workflow)?.profile),
   );
+  const connection = data?.connections?.find(
+    (c: any) => c.profileId === form.id,
+  );
+  const draftConnection = data?.connections?.find(
+    (c: any) => c.profileId === chosenProfile?.id,
+  );
   const cloudPreview =
     chosenProfile?.provider === "openrouter"
-      ? cloudExportText(chosenProfile, instruction)
+      ? cloudExportText(chosenProfile, instruction, draftConnection)
       : "";
+  useEffect(() => {
+    let current = true;
+    setExportHash("");
+    if (cloudPreview)
+      void crypto.subtle
+        .digest("SHA-256", new TextEncoder().encode(cloudPreview))
+        .then((bytes) => {
+          if (current)
+            setExportHash(
+              Array.from(new Uint8Array(bytes))
+                .map((b) => b.toString(16).padStart(2, "0"))
+                .join(""),
+            );
+        });
+    return () => {
+      current = false;
+    };
+  }, [cloudPreview]);
+  async function connectionAction(action: string) {
+    if (!connection) return;
+    const apiKey = cloudKey;
+    setCloudKey("");
+    await api("/v1/agents/connections", "PUT", {
+      id: connection.id,
+      revision: connection.status.revision,
+      action,
+      ...(action === "enable" ? { confirmed: true } : {}),
+      ...(action === "rotate" ? { apiKey } : {}),
+      ...(action === "configure"
+        ? {
+            model: connectionModel,
+            maxPricePerMillionUSD: Number(priceCap),
+            consent: true,
+          }
+        : {}),
+    });
+    setConnectionConsent(false);
+    await refresh();
+  }
   async function queueDraft() {
     const cloudContextHash = cloudPreview
       ? Array.from(
@@ -198,6 +247,11 @@ export function Agents({
           const p = data?.profiles.find((p: any) => p.id === e.target.value);
           setForm(p ?? empty());
           setKnowledge(p?.knowledge.map((k: any) => k.text).join("\n\n") ?? "");
+          const c = data?.connections?.find((c: any) => c.profileId === p?.id);
+          setConnectionModel(c?.status.model ?? "");
+          setPriceCap(String(c?.status.maxPricePerMillionUSD ?? 0));
+          setCloudKey("");
+          setConnectionConsent(false);
         }}
       >
         <option value="">New profile</option>
@@ -240,13 +294,17 @@ export function Agents({
         Model provider
         <select
           value={form.provider}
-          onChange={(e) => field("provider", e.target.value)}
+          onChange={(e) => {
+            field("provider", e.target.value);
+            setCloudKey("");
+            setConnectionConsent(false);
+          }}
         >
           <option value="local">Local Mac model</option>
-          <option value="openrouter">OpenRouter (free-only)</option>
+          <option value="openrouter">OpenRouter</option>
         </select>
       </label>
-      {form.provider === "local" ? (
+      {form.provider === "local" && (
         <label>
           Model
           <select
@@ -261,20 +319,16 @@ export function Agents({
             ))}
           </select>
         </label>
-      ) : (
-        <label>
-          OpenRouter model ID
-          <input
-            value={form.modelProfileId}
-            onChange={(e) => field("modelProfileId", e.target.value)}
-          />
-        </label>
       )}
       <button
         disabled={busy}
         onClick={() =>
           void action("/v1/agents/profiles", {
             ...form,
+            modelProfileId:
+              form.provider === "openrouter"
+                ? form.modelProfileId || "per-profile-connection"
+                : form.modelProfileId,
             knowledge: knowledge
               ? [{ name: "Reference knowledge", text: knowledge }]
               : [],
@@ -326,7 +380,8 @@ export function Agents({
           busy ||
           !workflow ||
           !instruction ||
-          (!!cloudPreview && (!cloudConsent || !data?.openRouter.enabled))
+          (!!cloudPreview &&
+            (!cloudConsent || !draftConnection?.status.enabled))
         }
         onClick={() => void runAction(queueDraft, "Adding draft to the queue…")}
       >
@@ -347,6 +402,10 @@ export function Agents({
         <details>
           <summary>Information proposed for cloud review</summary>
           <pre style={{ whiteSpace: "pre-wrap" }}>{cloudPreview}</pre>
+          <p>
+            Exact export text SHA-256:{" "}
+            <code>{exportHash || "Calculating…"}</code>
+          </p>
         </details>
       )}
       {cloudPreview && (
@@ -358,62 +417,189 @@ export function Agents({
           />
           For this cloud draft, I approve sending the task instructions and
           selected agent's role, methodology and reference knowledge to
-          OpenRouter and Phala. No source data is attached automatically.
+          OpenRouter and its selected zero-retention provider at the disclosed
+          per-request token price ceiling. No source data is attached
+          automatically.
         </label>
       )}
-      <h3>Remote models & agents</h3>
-      <p>
-        Free-only model: Xing4.0 29B A4B via Phala. Zero-retention routing, no
-        paid fallback. Existing source workflows remain local.
-      </p>
-      <label>
-        OpenRouter API key
-        <input
-          type="password"
-          autoComplete="off"
-          value={cloudKey}
-          onChange={(e) => setCloudKey(e.target.value)}
-        />
-      </label>
-      <button
-        disabled={busy || !cloudKey}
-        onClick={() => {
-          const apiKey = cloudKey;
-          setCloudKey("");
-          void action("/v1/agents/cloud/key", { apiKey });
-        }}
-      >
-        Save key securely
-      </button>
-      <p>
-        {data?.openRouter.hasKey
-          ? "Key saved in the encrypted local vault."
-          : "No key saved."}
-      </p>
-      <button
-        disabled={busy || !data?.openRouter.hasKey}
-        onClick={() => void action("/v1/agents/cloud/check", {})}
-      >
-        Check free access
-      </button>
-      <p>{data?.openRouter.lastCheck?.reason}</p>
-      <button
-        disabled={
-          busy || !data?.openRouter.lastCheck?.ready || data?.openRouter.enabled
-        }
-        onClick={() =>
-          void action("/v1/agents/cloud/enable", { confirmed: true })
-        }
-      >
-        Enable free specialist drafts
-      </button>
-      <button
-        disabled={busy || !data?.openRouter.enabled}
-        onClick={() => void action("/v1/agents/cloud/disable", {})}
-      >
-        Disable cloud access
-      </button>
-      <p>{data?.openRouter.reason}</p>
+      {form.provider === "openrouter" && (
+        <section aria-label="Profile OpenRouter connection">
+          <h3>Profile OpenRouter connection</h3>
+          <p>
+            Save the profile first. Each profile has its own sealed key and
+            model. Connections start disabled. Zero allows only :free models. A
+            positive ceiling permits charges up to that USD price per million
+            input and output tokens on each request. There is no cumulative
+            monthly budget.
+          </p>
+          <label>
+            Connection model ID
+            <input
+              value={connectionModel}
+              onChange={(e) => {
+                setConnectionModel(e.target.value);
+                setConnectionConsent(false);
+              }}
+            />
+          </label>
+          <label>
+            Max price per million tokens (USD)
+            <input
+              type="number"
+              min="0"
+              max="1000"
+              step="any"
+              value={priceCap}
+              onChange={(e) => {
+                setPriceCap(e.target.value);
+                setConnectionConsent(false);
+              }}
+            />
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={connectionConsent}
+              onChange={(e) => setConnectionConsent(e.target.checked)}
+            />
+            I consent to this profile's OpenRouter connection and this
+            per-request price ceiling. Each draft requires separate approval of
+            its exact export text and hash.
+          </label>
+          <label>
+            OpenRouter API key
+            <input
+              type="password"
+              autoComplete="off"
+              value={cloudKey}
+              onChange={(e) => setCloudKey(e.target.value)}
+            />
+          </label>
+          <p>
+            {connection?.status.hasKey
+              ? "Key saved in the encrypted local vault."
+              : "No key saved for this profile."}
+          </p>
+          {!connection && (
+            <button
+              disabled={
+                busy ||
+                !cloudKey ||
+                !connectionConsent ||
+                !connectionModel ||
+                priceCap === "" ||
+                !data.profiles.some(
+                  (p: any) => p.id === form.id && p.provider === "openrouter",
+                )
+              }
+              onClick={() => {
+                const apiKey = cloudKey;
+                setCloudKey("");
+                void runAction(async () => {
+                  await api("/v1/agents/connections", "POST", {
+                    id: crypto.randomUUID(),
+                    profileId: form.id,
+                    provider: "openrouter",
+                    model: connectionModel,
+                    maxPricePerMillionUSD: Number(priceCap),
+                    consent: true,
+                    apiKey,
+                  });
+                  setConnectionConsent(false);
+                  await refresh();
+                }, "Saving disabled connection…");
+              }}
+            >
+              Save connection securely
+            </button>
+          )}
+          {connection && (
+            <>
+              <p>
+                Saved model: {connection.status.model}. Ceiling: $
+                {connection.status.maxPricePerMillionUSD}/million tokens.
+                {connection.status.enabled ? " Enabled." : " Disabled."}
+              </p>
+              <button
+                disabled={
+                  busy ||
+                  !connectionConsent ||
+                  !connectionModel ||
+                  priceCap === ""
+                }
+                onClick={() =>
+                  void runAction(
+                    () => connectionAction("configure"),
+                    "Saving disabled connection policy…",
+                  )
+                }
+              >
+                Save model and ceiling
+              </button>
+              <button
+                disabled={busy || !cloudKey}
+                onClick={() =>
+                  void runAction(
+                    () => connectionAction("rotate"),
+                    "Rotating key and holding drafts…",
+                  )
+                }
+              >
+                Rotate key
+              </button>
+              <button
+                disabled={busy}
+                onClick={() =>
+                  void runAction(
+                    () => connectionAction("check"),
+                    "Checking access…",
+                  )
+                }
+              >
+                Check access (holds drafts)
+              </button>
+              <p>
+                {connection.status.lastCheck
+                  ? connection.status.lastCheck.ready
+                    ? "Eligibility check passed."
+                    : "Eligibility check held; verify account allowance, pricing and ZDR availability."
+                  : "Not checked."}
+              </p>
+              <button
+                disabled={
+                  busy ||
+                  !connection.status.lastCheck?.ready ||
+                  connection.status.enabled
+                }
+                onClick={() =>
+                  void runAction(
+                    () => connectionAction("enable"),
+                    "Enabling reviewed connection…",
+                  )
+                }
+              >
+                Enable connection
+              </button>
+              <button
+                disabled={busy || !connection.status.enabled}
+                onClick={() =>
+                  void runAction(
+                    () => connectionAction("disable"),
+                    "Disabling connection…",
+                  )
+                }
+              >
+                Disable connection
+              </button>
+            </>
+          )}
+          <p>
+            Checks, edits and key rotation disable the connection and hold
+            in-flight or queued drafts. Check access and explicitly enable
+            again. Provider failures hold without fallback.
+          </p>
+        </section>
+      )}
       <p>
         Remote agent messages use an authenticated HTTPS REST transport. No
         remote peers are enrolled. The paired Mac workspace continues to use its

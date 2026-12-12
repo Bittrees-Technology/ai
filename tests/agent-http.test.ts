@@ -1,3 +1,7 @@
+import {
+  CloudConnection,
+  cloudModel,
+} from "../modules/agents/cloud-connection.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -30,6 +34,7 @@ test("agent configuration and queue stay behind existing local authentication an
     },
     () => null,
     () => true,
+    new CloudConnection(":memory:", vault, async () => ({ ready: true })),
   );
   const server = createServer();
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -201,6 +206,118 @@ test("agent configuration and queue stay behind existing local authentication an
         })
       ).status,
       400,
+    );
+    const apiKey = "sk-or-v1-" + "a".repeat(64),
+      profileId = randomUUID();
+    profiles.save({
+      id: profileId,
+      name: "Cloud",
+      role: "Review",
+      methodology: "Draft only",
+      knowledge: [],
+      provider: "openrouter",
+      modelProfileId: "cloud-reference",
+    });
+    const config = {
+      id: randomUUID(),
+      profileId,
+      provider: "openrouter",
+      model: cloudModel,
+      maxPricePerMillionUSD: 0,
+      consent: true,
+      apiKey,
+    };
+    for (const method of ["GET", "POST", "PUT", "DELETE"]) {
+      assert.equal(
+        (await fetch(base + "/connections", { method })).status,
+        401,
+      );
+      assert.equal(
+        (
+          await fetch(base + "/connections", {
+            method,
+            headers: { ...headers, Origin: "https://evil.test" },
+          })
+        ).status,
+        403,
+      );
+    }
+    const invalid = await fetch(base + "/connections", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ ...config, enabled: true }),
+    });
+    assert.equal(invalid.status, 400);
+    assert(!(await invalid.text()).includes(apiKey));
+    const created = await fetch(base + "/connections", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(config),
+    });
+    assert.equal(created.status, 201);
+    let c = await created.json();
+    assert.equal(c.status.enabled, false);
+    assert(!JSON.stringify(c).includes(apiKey));
+    for (const action of [
+      "check",
+      "enable",
+      "rotate",
+      "check",
+      "enable",
+      "disable",
+    ]) {
+      const r = await fetch(base + "/connections", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          id: c.id,
+          revision: c.status.revision,
+          action,
+          ...(action === "enable" ? { confirmed: true } : {}),
+          ...(action === "rotate" ? { apiKey } : {}),
+        }),
+      });
+      assert.equal(r.status, 200);
+      c = await r.json();
+      assert(!JSON.stringify(c).includes(apiKey));
+    }
+    const extra = await fetch(base + "/connections", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        id: c.id,
+        revision: c.status.revision,
+        action: "check",
+        apiKey,
+      }),
+    });
+    assert.equal(extra.status, 400);
+    assert(!(await extra.text()).includes(apiKey));
+    assert(
+      !(
+        await (await fetch(base + "/connections", { headers })).text()
+      ).includes(apiKey),
+    );
+    assert(!(await (await fetch(base, { headers })).text()).includes(apiKey));
+    assert.equal(
+      (
+        await fetch(base + "/cloud/key", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ apiKey }),
+        })
+      ).status,
+      404,
+    );
+    const removed = await fetch(base + "/connections", {
+      method: "DELETE",
+      headers,
+      body: JSON.stringify({ id: c.id, revision: c.status.revision }),
+    });
+    assert.equal(removed.status, 200);
+    assert.deepEqual(
+      await (await fetch(base + "/connections", { headers })).json(),
+      { items: [] },
     );
   } finally {
     await queue.close();

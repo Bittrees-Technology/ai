@@ -155,7 +155,8 @@ test("OpenRouter denies unapproved export and paid models without sending reques
   const base = {
     model: "test/model:free",
     prompt: "x",
-    apiKey: "secret",
+    apiKey: "sk-or-v1-" + "a".repeat(64),
+    provider: "phala",
     authorization: {
       networkAllowed: false,
       dataExportAllowed: false,
@@ -190,6 +191,7 @@ test("OpenRouter requests HTTPS, zero prices, no fallbacks and no retention", as
     assert.equal(b.provider.zdr, true);
     return Response.json({
       id: "receipt",
+      provider: "Phala",
       model: "test/model:free",
       choices: [{ message: { content: "draft" } }],
     });
@@ -198,7 +200,8 @@ test("OpenRouter requests HTTPS, zero prices, no fallbacks and no retention", as
     {
       model: "test/model:free",
       prompt: "x",
-      apiKey: "secret",
+      apiKey: "sk-or-v1-" + "a".repeat(64),
+      provider: "phala",
       authorization: {
         networkAllowed: true,
         dataExportAllowed: true,

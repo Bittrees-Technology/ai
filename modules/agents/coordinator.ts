@@ -54,10 +54,7 @@ export class AgentCoordinator {
       bindings: this.profiles.bindings(),
       roles: this.profiles.roles(),
       drafts: this.drafts().slice(-100),
-      openRouter: this.cloud?.status() ?? {
-        enabled: false,
-        reason: "Cloud connection unavailable",
-      },
+      connections: this.cloud?.status().items ?? [],
       transport: {
         local: "Authenticated loopback REST",
         remote: "HTTPS REST transport prepared; no remote peer enrolled",
@@ -85,9 +82,13 @@ export class AgentCoordinator {
         input.taskKind,
       ),
     );
+    const connection =
+      snapshot.profile.provider === "openrouter"
+        ? this.cloud?.forProfile(snapshot.profile.id)
+        : undefined;
     if (
       snapshot.profile.provider === "openrouter" &&
-      (!input.cloudConsent || !this.cloud?.status().enabled)
+      (!input.cloudConsent || !connection?.status.enabled)
     )
       throw Error(
         "Cloud task needs an enabled connection and explicit export confirmation",
@@ -96,7 +97,9 @@ export class AgentCoordinator {
       snapshot.profile.provider === "openrouter" &&
       input.cloudContextHash !==
         createHash("sha256")
-          .update(cloudExportText(snapshot.profile, input.instruction))
+          .update(
+            cloudExportText(snapshot.profile, input.instruction, connection),
+          )
           .digest("hex")
     )
       throw Error(
@@ -107,6 +110,7 @@ export class AgentCoordinator {
       inputHash,
       input,
       snapshot,
+      connection,
       state: "queued",
       createdAt: Date.now(),
     };
@@ -129,18 +133,27 @@ export class AgentCoordinator {
           let output: string;
           let remoteReceipt: unknown;
           if (snapshot.profile.provider === "openrouter") {
-            if (!input.cloudConsent || !this.cloud)
+            if (!input.cloudConsent || !this.cloud || !connection)
               throw Error("Cloud export not approved");
             const remote = await this.cloud.generate(
+              snapshot.profile.id,
               prompt,
-              snapshot.profile.modelProfileId,
               signal,
               input.operationId,
+              { id: connection.id, revision: connection.status.revision },
             );
             output = remote.output;
             model = {
               profile: { model: remote.model },
-              digest: "remote-provider-receipt",
+              digest: createHash("sha256")
+                .update(
+                  canonical({
+                    providerReceipt: remote,
+                    model: remote.model,
+                    connectionRevision: connection.status.revision,
+                  }),
+                )
+                .digest("hex"),
             };
             remoteReceipt = remote;
           } else {
@@ -157,6 +170,15 @@ export class AgentCoordinator {
               .revision !== snapshot.revision
           )
             throw Error("Profile changed during execution");
+          if (connection) {
+            const current = this.cloud?.forProfile(snapshot.profile.id);
+            if (
+              !current?.status.enabled ||
+              current.id !== connection.id ||
+              current.status.revision !== connection.status.revision
+            )
+              throw Error("Cloud connection changed; result held");
+          }
           row.state = "draft";
           row.receipt = {
             remoteReceipt,
@@ -182,6 +204,7 @@ export class AgentCoordinator {
     return { id: row.id, state: "queued" };
   }
   async close() {
+    this.cloud?.stop();
     await Promise.all(this.pending.values());
     this.db.close();
     this.profiles.close();
