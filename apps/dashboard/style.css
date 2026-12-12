@@ -280,6 +280,8 @@ small {
   padding: 22px 0;
 }
 .error {
+  flex-wrap: wrap;
+  align-items: center;
   background: #fbe8e4;
   border: 1px solid #e8b9ae;
   color: #7a342a;
@@ -289,6 +291,9 @@ small {
   display: flex;
   justify-content: space-between;
   gap: 16px;
+}
+.error > span {
+  flex: 1 1 20rem;
 }
 .check {
   display: flex;
