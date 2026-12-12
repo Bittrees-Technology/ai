@@ -1,3 +1,4 @@
+import { WorkflowPanel, useWorkflowStatus } from "./workflow-panel.js";
 import React, { useState, useEffect } from "react";
 export function InvestorResearchPanel({
   api,
@@ -8,8 +9,12 @@ export function InvestorResearchPanel({
   onError: (e: unknown) => void;
   profiles: { id: string; model: string }[];
 }) {
-  const [status, setStatus] = useState<any>(null),
-    [busy, setBusy] = useState(false),
+  const panel = {
+    title: "Investor research",
+    ...useWorkflowStatus(api, "/v1/research/investors", onError),
+  };
+  const { status, refresh } = panel;
+  const [busy, setBusy] = useState(false),
     [profile, setProfile] = useState(""),
     [urls, setUrls] = useState(""),
     [target, setTarget] = useState(20),
@@ -21,16 +26,27 @@ export function InvestorResearchPanel({
     Record<string, string>
   >({});
   const [projectChoices, setProjectChoices] = useState<any[]>([]);
+  // Only the two project pickers need CRM. Retrying research reads its status alone.
+  const [needProjects, setNeedProjects] = useState(false);
+  function showProjects(event: React.SyntheticEvent<HTMLDetailsElement>) {
+    if (event.currentTarget.open) setNeedProjects(true);
+  }
   useEffect(() => {
-    if (status?.available)
-      void api("/v1/crm-projects")
-        .then((r) => setProjectChoices(r.projects || []))
-        .catch(onError);
-  }, [status?.available]);
-  const refresh = async () => setStatus(await api("/v1/research/investors"));
-  useEffect(() => {
-    void refresh().catch(onError);
-  }, []);
+    if (!needProjects) return;
+    let active = true;
+    void api("/v1/crm-projects")
+      .then((r) => {
+        if (active) setProjectChoices(r.projects || []);
+      })
+      .catch((error) => {
+        if (!active) return;
+        setNeedProjects(false);
+        onError(error);
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, needProjects]);
   useEffect(() => {
     if (
       !status?.jobs?.some(
@@ -38,7 +54,7 @@ export function InvestorResearchPanel({
       )
     )
       return;
-    const id = setInterval(() => void refresh().catch(onError), 10000);
+    const id = setInterval(() => void refresh(true), 10000);
     return () => clearInterval(id);
   }, [
     status?.jobs?.some(
@@ -56,10 +72,16 @@ export function InvestorResearchPanel({
       setBusy(false);
     }
   }
-  if (!status?.available) return null;
+  if (!status) return <WorkflowPanel {...panel} />;
   return (
-    <article className="card crm-dataset-panel" aria-label="Investor research">
-      <h3>Investor research</h3>
+    <WorkflowPanel
+      {...panel}
+      empty={
+        !status.jobs.length
+          ? "No research runs yet. Choose a model, describe your research and add approved source URLs."
+          : undefined
+      }
+    >
       <p>
         The local model searches the public sites you list and related team,
         about and contact pages on those exact hosts. It adds sourced people and
@@ -138,7 +160,7 @@ export function InvestorResearchPanel({
           Start private investor research
         </button>
       </fieldset>
-      <button onClick={() => void act(refresh)}>
+      <button disabled={busy || panel.loading} onClick={() => void refresh()}>
         Refresh research progress
       </button>
       {status.jobs.map((j: any) => (
@@ -175,7 +197,7 @@ export function InvestorResearchPanel({
             </p>
           )}
           {j.state !== "running" && (
-            <details>
+            <details onToggle={showProjects}>
               <summary>Automatic research and CRM follow-up</summary>
               <p>
                 Resume interrupted research on the same approved sources when
@@ -276,7 +298,7 @@ export function InvestorResearchPanel({
             )
           )}
           {j.state !== "running" && (
-            <details>
+            <details onToggle={showProjects}>
               <summary>Add sources and continue this run</summary>
               <fieldset
                 disabled={
@@ -452,6 +474,6 @@ export function InvestorResearchPanel({
           </details>
         </section>
       ))}
-    </article>
+    </WorkflowPanel>
   );
 }

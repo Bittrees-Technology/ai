@@ -109,6 +109,9 @@ const explanations: Record<string, string> = {
   INVALID_OUTPUT:
     "The model’s answer did not meet the required format or evidence rules. Start a fresh draft with another model or a revised request.",
 };
+function errorCode(error: unknown) {
+  return error instanceof Error && error.message ? error.message : "UNKNOWN";
+}
 const transport = createLocalApi();
 function App() {
   const requests = useRef<ReturnType<typeof workspaceApi> | null>(null);
@@ -124,9 +127,23 @@ function App() {
   );
   const [paired, setPaired] = useState(false),
     [page, setPage] = useState(workflowSetup ? "Workflows" : "Tasks"),
-    [error, setError] = useState(""),
+    [actionError, setError] = useState(""),
+    [refreshError, setRefreshError] = useState({ code: "", dismissed: false }),
     [busy, setBusy] = useState(false),
     [code, setCode] = useState("");
+  const error =
+    actionError || (refreshError.dismissed ? "" : refreshError.code);
+  const recoveryPage =
+    error === "CONNECTION_REQUIRED" || error === "CONNECTION_EXPIRED"
+      ? "Connections"
+      : error === "MODEL_UNAVAILABLE"
+        ? "Models"
+        : null;
+  function dismissError() {
+    setError("");
+    if (error === refreshError.code)
+      setRefreshError({ code: error, dismissed: true });
+  }
   const [tasks, setTasks] = useState<Task[]>([]),
     [memories, setMemories] = useState<Memory[]>([]),
     [profiles, setProfiles] = useState<Profile[]>([]),
@@ -177,6 +194,7 @@ function App() {
     epoch.current++;
     requests.current!.invalidate();
     requests.current = workspaceApi(transport);
+    setRefreshError({ code: "", dismissed: false });
     setBusy(false);
   }
   function clear() {
@@ -202,12 +220,9 @@ function App() {
     setMemoryIds([]);
   }
   function fail(e: unknown) {
-    const key = e instanceof Error ? e.message : "";
+    const key = errorCode(e);
     if (key === "WORKSPACE_CHANGED") return;
-    setError(
-      explanations[key] ??
-        "Could not complete the request. Check that the companion is running and try again.",
-    );
+    setError(key);
     if (key === "UNAUTHORIZED") clear();
   }
   const memoryViewEpoch = useRef(0);
@@ -229,27 +244,48 @@ function App() {
       memoryView = memoryViewEpoch.current,
       sequence = ++refreshSequence.current;
     const currentApi = requests.current!.api;
-    try {
-      const [t, m, p] = await Promise.all([
-        currentApi("/v1/requests"),
-        currentApi("/v1/memories"),
-        currentApi("/v1/profiles"),
-      ]);
-      if (version !== epoch.current || sequence !== refreshSequence.current)
-        return;
-      setTasks(t.items);
-      if (
-        memoryView === memoryViewEpoch.current &&
-        !document.hidden &&
-        document.hasFocus()
-      )
-        setMemories(m.items);
-      setProfiles(p.items);
-      setProfile((old) => old || p.defaultProfile?.id || p.items[0]?.id || "");
-    } catch (error) {
-      if (version === epoch.current && sequence === refreshSequence.current)
-        throw error;
+    const current = () =>
+      version === epoch.current && sequence === refreshSequence.current;
+    // Commit each successful read immediately. A slow sibling must not delay it.
+    async function read<T>(
+      path: string,
+      apply: (data: { items: T[]; defaultProfile?: Profile }) => void,
+    ) {
+      try {
+        const data = await currentApi(path);
+        if (!current()) return;
+        if (!Array.isArray(data?.items)) throw Error("LOCAL_INVALID_RESPONSE");
+        apply(data);
+      } catch (e) {
+        // Revoke the workspace immediately, even if another read is pending.
+        if (current() && errorCode(e) === "UNAUTHORIZED") fail(e);
+        throw e;
+      }
     }
+    const results = await Promise.allSettled([
+      read<Task>("/v1/requests", (t) => setTasks(t.items)),
+      read<Memory>("/v1/memories", (m) => {
+        if (
+          memoryView === memoryViewEpoch.current &&
+          !document.hidden &&
+          document.hasFocus()
+        )
+          setMemories(m.items);
+      }),
+      read<Profile>("/v1/profiles", (p) => {
+        setProfiles(p.items);
+        setProfile(
+          (old) => old || p.defaultProfile?.id || p.items[0]?.id || "",
+        );
+      }),
+    ]);
+    if (!current()) return;
+    const failure = results.find((result) => result.status === "rejected");
+    const code = failure ? errorCode(failure.reason) : "";
+    // Dismissal lasts through identical polls, until recovery or a new error.
+    setRefreshError((previous) =>
+      previous.code === code ? previous : { code, dismissed: false },
+    );
   }
   async function action(fn: () => Promise<void>) {
     const version = epoch.current;
@@ -337,7 +373,7 @@ function App() {
               aria-current={page === name ? "page" : undefined}
               onClick={() => {
                 setPage(name);
-                setError("");
+                dismissError();
               }}
             >
               {name}
@@ -371,9 +407,40 @@ function App() {
         </header>
         {paired && <UpdateNotice api={api} />}
         {error && (
-          <div className="error" role="alert">
-            {error}
-            <button onClick={() => setError("")}>Dismiss</button>
+          <div className="error" role="alert" aria-live="polite">
+            <span>
+              {explanations[error] ??
+                "Could not complete the request. Check that the companion is running and try again."}
+            </span>
+            <div className="actions">
+              {recoveryPage && (
+                <button
+                  onClick={() => {
+                    dismissError();
+                    setPage(recoveryPage);
+                  }}
+                >
+                  Open {recoveryPage}
+                </button>
+              )}
+              {error === "LOCAL_UNAVAILABLE" && (
+                <button
+                  disabled={busy}
+                  onClick={() =>
+                    void action(async () => {
+                      if (paired) await refresh();
+                      else {
+                        await api("/v1/health");
+                        setPaired(true);
+                      }
+                    })
+                  }
+                >
+                  Retry
+                </button>
+              )}
+              <button onClick={dismissError}>Dismiss</button>
+            </div>
           </div>
         )}
         {!paired ? (

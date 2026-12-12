@@ -44,8 +44,8 @@ export function CentralWorkflows({
     }
   }
   return (
-    <section aria-label="Central workflows">
-      <h2>Workflows on this Mac</h2>
+    <section aria-label="Central workflow status">
+      <h3>Central workflow status</h3>
       <p>
         Instructions and ordered steps come from{" "}
         <a
@@ -59,7 +59,7 @@ export function CentralWorkflows({
         Source-changing tasks require their separate connectors and permissions.
       </p>
       {error && <p role="alert">{error}</p>}
-      <p>
+      <p role="status">
         {state?.enabled
           ? "Listening for authorized work"
           : state?.configured
@@ -94,7 +94,7 @@ export function CentralWorkflows({
         </button>
       )}
       <details>
-        <summary>Connect or review this device</summary>
+        <summary>Advanced: import a legacy connection package</summary>
         <p>
           The private signing key stays encrypted on this Mac. Approval is
           separate from installing the app.
