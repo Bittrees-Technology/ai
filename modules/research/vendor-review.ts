@@ -7,6 +7,13 @@ import {
   type PageOptions,
   type PublicPage,
 } from "./public-pages.js";
+import {
+  sameHostDiscoveryURL,
+  sitemapLocations,
+  storeRoutes,
+  structuredProducts,
+  type DiscoveryKind,
+} from "./vendor-discovery.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { addAbortListener } from "node:events";
 
@@ -50,7 +57,7 @@ export const vendorAnswerSchema = z.strictObject({
       z.strictObject({
         field: z.enum(fields),
         sourceId: z.string(),
-        quote: z.string().min(1).max(180),
+        quote: z.string().min(1).max(300),
       }),
     )
     .max(8),
@@ -63,8 +70,8 @@ const forbidden =
   /(?:^|\/)(?:account|login|signin|auth|checkout|cart|search|admin)(?:\/|$)/i;
 const searchHosts =
   /(?:^|\.)(?:google\.[a-z.]+|bing\.com|yahoo\.com|duckduckgo\.com|search\.brave\.com)$/i;
-export const VENDOR_MAX_ATTEMPTS = 8;
-export const VENDOR_MAX_BYTES = 1_000_000;
+export const VENDOR_MAX_ATTEMPTS = 12;
+export const VENDOR_MAX_BYTES = 3_000_000;
 export const VENDOR_HOST_SPACING_MS = 500;
 export const VENDOR_DEADLINE_MS = 600000;
 type Metadata = z.infer<typeof vendorResearchSchema>;
@@ -151,6 +158,7 @@ export type VendorFetchFailure = {
   status: number | null;
   retryAfter: number | null;
   failure: FetchFailure;
+  discovery?: true;
 };
 export type VendorPages = {
   sources: Source[];
@@ -160,13 +168,16 @@ export type VendorPages = {
 };
 export class VendorFetchIssue extends Error {
   constructor(
-    public code: FetchFailure | "product_not_found",
+    public code:
+      FetchFailure | "product_not_found" | "structured_only_evidence",
     public failures: VendorFetchFailure[],
   ) {
     super(
       code === "product_not_found"
         ? "Product page not found by product-name tokens; task remains Open."
-        : `Vendor fetch ${code}; task remains Open.`,
+        : code === "structured_only_evidence"
+          ? "Vendor structured-only evidence; canonical product page has no static identity plus price/specification; task remains Open."
+          : `Vendor fetch ${code}; task remains Open.`,
     );
   }
 }
@@ -235,7 +246,29 @@ export class VendorReview {
       seen = new Set<string>();
     const productIds: string[] = [];
     const requested = requestedVendorFields(input);
-    type Entry = { url: string; depth: number; collection: boolean };
+    type Entry = {
+      url: string;
+      depth: number;
+      collection: boolean;
+      kind?: DiscoveryKind;
+      priority?: number;
+    };
+    const score = (e: Entry) => {
+      if (e.priority !== undefined) return e.priority;
+      const path = new URL(e.url).pathname;
+      return matchesProduct(slugText(path), input)
+        ? 9
+        : detailPath.test(path)
+          ? 4
+          : e.collection
+            ? 2
+            : discoveryPaths.test(path)
+              ? 1
+              : 0;
+    };
+    let sitemapCount = 0;
+    const structuredURLs = new Set<string>();
+    const discoveryStarted = new Set<string>();
     const queue: Entry[] = [
       { url: input.homepage, depth: 0, collection: false },
     ];
@@ -263,6 +296,17 @@ export class VendorReview {
       check();
       const entry = queue.shift()!;
       if (seen.has(entry.url)) continue;
+      if (
+        entry.kind &&
+        sources.some(
+          (s) =>
+            productIds.includes(s.id) &&
+            matchesProduct(s.text, input) &&
+            (vendorFieldPatterns.price!.test(s.text) ||
+              vendorFieldPatterns.specifications!.test(s.text)),
+        )
+      )
+        continue;
       seen.add(entry.url);
       if (entry.collection && ++collections > 2) continue;
       let outcome: FetchOutcome | undefined;
@@ -283,7 +327,8 @@ export class VendorReview {
             pageSignal.throwIfAborted();
             let firstHop = true;
             const options: PageOptions = {
-              maxRedirects: 2,
+              maxRedirects: entry.kind ? 0 : 2,
+              discovery: !!entry.kind,
               maxLinks: 100,
               maxBytes,
               beforeRequest: async (url) => {
@@ -295,7 +340,14 @@ export class VendorReview {
                 await beforeRequest(url);
               },
               now: this.now,
-              validateURL: (url) => vendorURL(url, hosts),
+              validateURL: (url) => {
+                if (!entry.kind) return vendorURL(url, hosts);
+                // Discovery queries can only be these exact worker-generated URLs.
+                const next = sourceURL(url, hosts);
+                if (next.href !== new URL(entry.url).href)
+                  throw Error("Discovery redirect refused");
+                return next;
+              },
               linkPaths: /./,
             };
             if (!this.fetchPage)
@@ -318,11 +370,12 @@ export class VendorReview {
           };
           outcome = await Promise.race([read(), aborted]);
           if (outcome.failure === null) {
-            const url = vendorURL(outcome.finalUrl, hosts);
+            const url = entry.kind
+              ? sourceURL(outcome.finalUrl, hosts)
+              : vendorURL(outcome.finalUrl, hosts);
             if (
               outcome.page.url !== url.href ||
-              Buffer.byteLength(outcome.page.text) > maxBytes ||
-              !outcome.page.text.trim()
+              Buffer.byteLength(outcome.page.text) > maxBytes
             )
               outcome = {
                 status: outcome.status,
@@ -349,6 +402,7 @@ export class VendorReview {
           status: outcome.status,
           retryAfter: outcome.retryAfter,
           failure: outcome.failure,
+          ...(entry.kind ? { discovery: true as const } : {}),
         });
         if (
           outcome.failure !== "rate_limited" ||
@@ -375,6 +429,115 @@ export class VendorReview {
       }
       const page = outcome.page;
       seen.add(page.url);
+      if (!entry.kind && structuredURLs.has(entry.url))
+        structuredURLs.add(page.url);
+      const enqueue = (url: string, kind?: DiscoveryKind, priority = 5) => {
+        if (!seen.has(url) && !queue.some((e) => e.url === url))
+          queue.push({ url, depth: 2, collection: false, kind, priority });
+      };
+      const local = (url: string) =>
+        sameHostDiscoveryURL(url, page.url, (u) => vendorURL(u, hosts));
+      const sitemapURL = (raw: string) =>
+        sameHostDiscoveryURL(raw, page.url, (raw) => {
+          if (raw.length > 2048 || new URL(raw).hash)
+            throw Error("Unsupported sitemap URL");
+          const u = sourceURL(raw, hosts);
+          if (u.search) {
+            if (
+              !/\/sitemap[^/]*\.xml$/i.test(u.pathname) ||
+              [...u.searchParams].some(
+                ([key, value]) =>
+                  !["from", "to"].includes(key) || !/^\d+$/.test(value),
+              ) ||
+              [...u.searchParams].length > 2
+            )
+              throw Error("Unsupported sitemap query");
+          }
+          const plain = new URL(u);
+          plain.search = "";
+          vendorURL(plain.href, hosts);
+          return u;
+        });
+      if (entry.kind) {
+        if (entry.kind === "robots") {
+          let hints = 0;
+          for (const match of page.text.matchAll(/^Sitemap:\s*(\S+)\s*$/gim)) {
+            if (++hints > 500) break;
+            try {
+              enqueue(sitemapURL(match[1]!), "sitemap", 6);
+            } catch {
+              /* refused */
+            }
+          }
+        } else if (entry.kind === "sitemap") {
+          const parsed = sitemapLocations(page.text, 500 - sitemapCount);
+          sitemapCount += parsed.entries.length;
+          for (const raw of parsed.entries) {
+            try {
+              const url = parsed.index ? sitemapURL(raw) : local(raw),
+                path = slugText(new URL(url).pathname);
+              if (parsed.index)
+                enqueue(url, "sitemap", /product/i.test(path) ? 5 : 1);
+              else if (detailPath.test(path) || matchesProduct(path, input))
+                enqueue(url, undefined, matchesProduct(path, input) ? 10 : 0);
+            } catch {
+              /* refused */
+            }
+          }
+        } else {
+          const parsed = structuredProducts(page.text, entry.kind, page.url);
+          for (const product of parsed.products) {
+            if (
+              !matchesProduct(product.title, input) &&
+              !matchesProduct(
+                slugText(new URL(product.url, page.url).pathname),
+                input,
+              )
+            )
+              continue;
+            try {
+              const url = local(product.url);
+              structuredURLs.add(url);
+              enqueue(url, undefined, 10);
+              if (product.handle && entry.kind !== "shopify-product")
+                enqueue(`${url}.js`, "shopify-product", 2);
+            } catch {
+              /* refused */
+            }
+          }
+          if (parsed.next) {
+            const next = new URL(entry.url);
+            const pageNumber = Number(next.searchParams.get("page"));
+            // Fixed list pages, bounded by the global attempt budget.
+            if (pageNumber < 12) {
+              next.searchParams.set("page", String(pageNumber + 1));
+              enqueue(next.href, "shopify-list", 4.5);
+            }
+          }
+        }
+        queue.sort((a, b) => score(b) - score(a));
+        continue; // Raw JSON/XML/robots NEVER enters the evidence source list.
+      }
+      if (
+        entry.depth === 0 &&
+        !discoveryStarted.has(new URL(page.url).origin)
+      ) {
+        const origin = new URL(page.url).origin;
+        discoveryStarted.add(origin);
+        enqueue(`${origin}/robots.txt`, "robots", 1.5);
+        enqueue(`${origin}/sitemap.xml`, "sitemap", 1);
+        if (page.platform)
+          for (const route of storeRoutes(
+            origin,
+            page.platform,
+            vendorTokens(input.productName).join(" "),
+          ))
+            enqueue(
+              route.url,
+              route.kind,
+              route.kind === "shopify-list" || route.kind === "woo" ? 6 : 5,
+            );
+      }
       const source = {
         id: `vendor-${sources.length + 1}`,
         url: page.url,
@@ -390,7 +553,10 @@ export class VendorReview {
       )
         productIds.push(source.id);
       // Only the canonical homepage and at most two collection/category pages expand.
-      if (entry.depth !== 0 && !entry.collection) continue;
+      if (entry.depth !== 0 && !entry.collection) {
+        queue.sort((a, b) => score(b) - score(a));
+        continue;
+      }
       if (entry.depth >= 2) continue;
       const links = page.links.slice(0, 100).flatMap((raw): Entry[] => {
         try {
@@ -414,27 +580,26 @@ export class VendorReview {
           return [];
         }
       });
-      const score = (e: Entry) => {
-        const path = new URL(e.url).pathname;
-        return matchesProduct(slugText(path), input)
-          ? 4
-          : detailPath.test(path)
-            ? 3
-            : e.collection
-              ? 2
-              : discoveryPaths.test(path)
-                ? 1
-                : 0;
-      };
       queue.push(...links);
       queue.sort((a, b) => score(b) - score(a));
     }
     check();
+    const staticEvidence = sources.some(
+      (s) =>
+        productIds.includes(s.id) &&
+        matchesProduct(s.text, input) &&
+        (vendorFieldPatterns.price!.test(s.text) ||
+          vendorFieldPatterns.specifications!.test(s.text)),
+    );
+    if (sources.some((s) => structuredURLs.has(s.url)) && !staticEvidence)
+      throw new VendorFetchIssue("structured_only_evidence", failures);
     if (!productIds.length) {
       const failure =
         failures.find((f) => f.failure === "rate_limited") ??
         failures.find((f) => f.failure === "server_error") ??
-        failures[0];
+        failures.find((f) => f.failure === "size") ??
+        failures.find((f) => !f.discovery) ??
+        failures.find((f) => f.failure !== "http");
       throw new VendorFetchIssue(
         failure?.failure ?? "product_not_found",
         failures,
@@ -471,8 +636,26 @@ export function vendorContext(
   return [
     ...select(products, productBudget),
     ...select(policies, budget - productBudget),
-  ];
+  ].map((source, i) => ({ sourceNumber: i + 1, ...source }));
 }
+
+/** Only punctuation is folded; case, whitespace and word order remain exact. */
+export const normalizeVendorQuote = (s: string) =>
+  s
+    .replace(/[‘’]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/[‐‑‒–—−]/g, "-");
+const vendorFieldPatterns: Record<string, RegExp> = {
+  price:
+    /(?:[$€£¥]|\b(?:USD|EUR|GBP|MXN|CAD|AUD)\b).*\d|\d.*\b(?:USD|EUR|GBP|MXN|CAD|AUD)\b/i,
+  specifications:
+    /\d.*(?:\b(?:GB|TB|RAM|CPU|GPU|Xeon|watts?|hashrate|specifications?)\b|[TGM]H\s*\/\s*s)/i,
+  shippingNevada: /\b(?:Nevada|NV)\b/i,
+  shippingPortugal: /\bPortugal\b/i,
+  taxes: /\b(?:tax(?:es)?|VAT|IVA|MwSt)\b/i,
+  warranty: /warrant|garant/i,
+  businessContact: /@|\b(?:phone|contact|tel|address)\b/i,
+};
 
 export function renderVendorReview(
   raw: unknown,
@@ -484,11 +667,26 @@ export function renderVendorReview(
   const quotes = new Map<string, { source: Source; quote: string }>();
   for (const item of answer.excerpts) {
     const source = pages.sources.find((s) => s.id === item.sourceId);
-    if (!source || !source.text.includes(item.quote) || quotes.has(item.field))
+    const normalized = normalizeVendorQuote(item.quote);
+    const offset = source
+      ? normalizeVendorQuote(source.text).indexOf(normalized)
+      : -1;
+    if (
+      !source ||
+      (offset < 0 &&
+        pages.sources.some((s) =>
+          normalizeVendorQuote(s.text).includes(normalized),
+        ))
+    )
+      throw Error("Vendor quote/source mismatch; no result saved.");
+    if (offset < 0 || quotes.has(item.field))
       throw Error(
         "Vendor quotation did not match fetched text; no result saved.",
       );
-    quotes.set(item.field, { source, quote: item.quote });
+    quotes.set(item.field, {
+      source,
+      quote: source.text.slice(offset, offset + item.quote.length),
+    });
   }
   const identity = quotes.get("productIdentity");
   const support = [quotes.get("price"), quotes.get("specifications")].filter(
@@ -503,21 +701,10 @@ export function renderVendorReview(
     throw Error(
       "Product identity and a price/specification quote are required; task remains Open.",
     );
-  const fieldPatterns: Record<string, RegExp> = {
-    price:
-      /(?:[$€£¥]|\b(?:USD|EUR|GBP|MXN|CAD|AUD)\b).*\d|\d.*\b(?:USD|EUR|GBP|MXN|CAD|AUD)\b/i,
-    specifications:
-      /\d.*(?:\b(?:GB|TB|RAM|CPU|GPU|Xeon|watts?|hashrate|specifications?)\b|[TGM]H\s*\/\s*s)/i,
-    shippingNevada: /\b(?:Nevada|NV)\b/i,
-    shippingPortugal: /\bPortugal\b/i,
-    taxes: /\b(?:tax(?:es)?|VAT|IVA|MwSt)\b/i,
-    warranty: /warrant|garant/i,
-    businessContact: /@|\b(?:phone|contact|tel|address)\b/i,
-  };
   for (const [field, { quote }] of quotes) {
     const shipping = field === "shippingNevada" || field === "shippingPortugal";
     if (
-      (fieldPatterns[field] && !fieldPatterns[field].test(quote)) ||
+      (vendorFieldPatterns[field] && !vendorFieldPatterns[field].test(quote)) ||
       (shipping && !/ship|deliver|env[ií]o|versand|liefer|exped/i.test(quote))
     )
       throw Error(
