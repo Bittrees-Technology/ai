@@ -122,6 +122,8 @@ export class ProjectWork {
       "CREATE TABLE IF NOT EXISTS settings(id TEXT PRIMARY KEY,payload BLOB NOT NULL)",
     );
     for (const j of this.list())
+      if (j.vendorState) this.vendorReview.restore(j.vendorState);
+    for (const j of this.list())
       if (
         j.state === "running" ||
         (j.state === "paused" &&

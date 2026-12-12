@@ -240,6 +240,7 @@ type HostCache = { entries: Map<string, Cached> };
 // One process-wide lane, including independent jobs/readers. No parallel vendor fetches.
 let vendorLane: Promise<void> = Promise.resolve();
 const pacingClocks = new WeakMap<() => number, Map<string, number>>();
+const cooldownClocks = new WeakMap<() => number, Map<string, number>>();
 type Reader = (
   url: string,
   hosts: string[],
@@ -273,11 +274,25 @@ export class VendorReview {
       limit: this.cached(job, input.homepage) ? 3 : 6,
     };
   }
+  restore(state: VendorJobState) {
+    let cooldowns = cooldownClocks.get(this.now);
+    if (!cooldowns) {
+      cooldowns = new Map();
+      cooldownClocks.set(this.now, cooldowns);
+    }
+    for (const [host, at] of cooldowns)
+      if (at <= this.now()) cooldowns.delete(host);
+    for (const [host, at] of Object.entries(state.cooldowns))
+      if (at > this.now())
+        cooldowns.set(host, Math.max(at, cooldowns.get(host) ?? 0));
+    return cooldowns;
+  }
   cooldown(raw: unknown, state: VendorJobState) {
     const input = vendorMetadata(raw);
+    const cooldowns = this.restore(state);
     return Math.max(
       0,
-      ...approvedHosts(input).map((h) => state.cooldowns[hostKey(h)] ?? 0),
+      ...approvedHosts(input).map((h) => cooldowns.get(hostKey(h)) ?? 0),
     );
   }
   private cached(job: string, url: string) {
@@ -463,7 +478,7 @@ export class VendorReview {
       if (attempts >= maxAttempts)
         throw Error("Vendor attempt budget exhausted");
       const key = hostKey(url.hostname);
-      const cooling = state.cooldowns[key] ?? 0;
+      const cooling = this.restore(state).get(key) ?? 0;
       if (cooling > this.now()) throw new VendorCooldown(key, cooling);
       // Drop old pacing entries; retain all starts inside the spacing window.
       for (const [h, at] of lastRequest)
@@ -641,6 +656,7 @@ export class VendorReview {
                 : 60;
             const nextCheckAt = this.now() + Math.max(spacing, seconds * 1000);
             state.cooldowns[host] = nextCheckAt;
+            this.restore(state);
             if (
               !state.retries[outcome.finalUrl] &&
               Object.keys(state.retries).length >= 1000

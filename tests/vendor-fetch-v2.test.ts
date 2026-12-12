@@ -1235,3 +1235,16 @@ test("request and retry reservations are checkpointed before an uncertain dispat
   assert.equal(receipts.at(-1).calls, 1);
   assert.equal(budget.attempts, 2);
 });
+
+test("host cooldown applies to another job and reader on the same process clock", async () => {
+  const f = fixture({ "https://vendor.example/": { status: 429 } });
+  await assert.rejects(f.run(), VendorCooldown);
+  await assert.rejects(
+    f.reader.sources(f.m, signal(), "another-job", {
+      cooldowns: {},
+      retries: {},
+    }),
+    VendorCooldown,
+  );
+  assert.equal(f.calls.length, 1);
+});
