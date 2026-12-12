@@ -914,13 +914,8 @@ export function localApi({
           agents.profiles.enableRole(req.params.slug, action === "enable"),
         );
       });
-    app.post("/v1/agents/cloud/key", (req, res) => {
-      if (!agents.cloud) throw Error("Cloud unavailable");
-      res.json(agents.cloud.install(req.body));
-    });
     app.get("/v1/agents/connections", (_req, res) => {
       res.json(agents.cloud?.status() ?? { items: [] });
-    });
     });
     app.post("/v1/agents/connections", (req, res) => {
       if (!agents.cloud) throw Error("Cloud unavailable");
