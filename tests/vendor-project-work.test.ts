@@ -38,6 +38,7 @@ async function fixture(
     retryAfter?: number;
     longQuote?: boolean;
     twoHosts?: boolean;
+    restartCooldown?: boolean;
     exercise?: (context: {
       worker: ProjectWork;
       task: any;
@@ -338,6 +339,19 @@ async function fixture(
       createError = error;
     }
     await wait();
+    if (options.restartCooldown) {
+      const before = worker.status()[0];
+      await worker.close();
+      worker = open();
+      assert.deepEqual(worker.status()[0].vendorState, before.vendorState);
+      assert.deepEqual(
+        worker.status()[0].vendorDeferred,
+        before.vendorDeferred,
+      );
+      clock += 61000;
+      await worker.resume(before.id);
+      await wait();
+    }
     await options.exercise?.({
       worker,
       task,
@@ -919,4 +933,18 @@ test("oversized model quote yields a field-specific hold without saving", async 
     f.status.vendorIssues[0].error,
     /excerpts.0.quote: too_big \(maximum 500\)/,
   );
+});
+
+test("durable automatic cooldown resumes after restart without resetting retry or request budget", async () => {
+  const f = await fixture({
+    automatic: true,
+    vendorRateLimit: true,
+    rateLimitOnce: true,
+    restartCooldown: true,
+  });
+  assert.equal(f.notes, 1);
+  assert.equal(f.status.vendorIssues, undefined);
+  const claims = f.calls.filter((c) => c.name === "tasks.claim");
+  assert.equal(claims[0]!.args.runId, claims[1]!.args.runId);
+  assert.ok(f.fetches <= 6);
 });

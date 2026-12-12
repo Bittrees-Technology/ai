@@ -337,6 +337,7 @@ export class VendorReview {
     job = "default",
     state = this.defaultState,
     budget?: VendorRequestBudget,
+    checkpoint = () => {},
   ): Promise<VendorPages> {
     const previous = vendorLane;
     let release!: () => void;
@@ -353,7 +354,14 @@ export class VendorReview {
         }),
       ]);
       signal.throwIfAborted();
-      return await this.readSources(raw, signal, job, state, budget);
+      return await this.readSources(
+        raw,
+        signal,
+        job,
+        state,
+        budget,
+        checkpoint,
+      );
     } finally {
       listener?.[Symbol.dispose]();
       release();
@@ -364,7 +372,8 @@ export class VendorReview {
     signal: AbortSignal,
     job: string,
     state: VendorJobState,
-    budget?: VendorRequestBudget,
+    budget: VendorRequestBudget | undefined,
+    checkpoint: () => void,
   ): Promise<VendorPages> {
     const input = vendorMetadata(raw),
       hosts = approvedHosts(input);
@@ -475,6 +484,8 @@ export class VendorReview {
       }
       attempts++;
       budget.attempts = attempts;
+      // Reserve before dispatch so restart cannot replay an uncertain retry or reset the task cap.
+      checkpoint();
       lastRequest.set(key, this.now());
     };
     while (queue.length) {
@@ -645,8 +656,10 @@ export class VendorReview {
             state.retries[outcome.finalUrl] = retry;
             throw new VendorCooldown(host, nextCheckAt, retry.used);
           }
-        } else
+        } else {
           for (const url of retriedURLs) state.retries[url]!.pending = false;
+          checkpoint();
+        }
         if (cacheable) this.remember(job, entry.url, outcome);
       }
       if (!outcome || outcome.failure !== null) {

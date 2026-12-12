@@ -1211,3 +1211,27 @@ test("rendered note stays at 3500 even when every quote is within 500", async ()
     /rendered result.*maximum 3500/,
   );
 });
+
+test("request and retry reservations are checkpointed before an uncertain dispatch", async () => {
+  const f = fixture({ "https://vendor.example/": { status: 429 } });
+  const state = { cooldowns: {}, retries: {} };
+  const budget = f.reader.budget(f.m, "durable");
+  const receipts: any[] = [];
+  const checkpoint = () => {
+    receipts.push(structuredClone({ state, budget, calls: f.calls.length }));
+  };
+  await assert.rejects(
+    f.reader.sources(f.m, signal(), "durable", state, budget, checkpoint),
+    VendorCooldown,
+  );
+  assert.equal(receipts[0].budget.attempts, 1);
+  assert.equal(receipts[0].calls, 0);
+  f.advance(60000);
+  await assert.rejects(
+    f.reader.sources(f.m, signal(), "durable", state, budget, checkpoint),
+    (e: any) => e.exhausted,
+  );
+  assert.equal(receipts.at(-1).state.retries[f.m.homepage].used, true);
+  assert.equal(receipts.at(-1).calls, 1);
+  assert.equal(budget.attempts, 2);
+});

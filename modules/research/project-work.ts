@@ -968,6 +968,7 @@ export class ProjectWork {
               j.id,
               j.vendorState,
               j.claim.vendorBudget,
+              () => this.save(j),
             );
             const budget = Math.min(
               14000,
