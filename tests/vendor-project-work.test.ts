@@ -33,6 +33,7 @@ async function fixture(
     badCursor?: boolean;
     extraField?: boolean;
     capacity?: boolean;
+    vendorRateLimit?: boolean;
     exercise?: (context: {
       worker: ProjectWork;
       task: any;
@@ -239,6 +240,13 @@ async function fixture(
   };
   const review = new VendorReview(async (url) => {
     fetches++;
+    if (options.vendorRateLimit)
+      return {
+        status: 429,
+        retryAfter: 61,
+        finalUrl: url,
+        failure: "rate_limited" as const,
+      };
     return {
       url,
       text: url.endsWith("/")
@@ -756,7 +764,11 @@ test("a source rate-limit stop releases its local claim without an issue record"
         rateLimited.id,
         releaseInput(rateLimited),
       );
-      assert.deepEqual(result, { id: rateLimited.id, released: true, resumed: false });
+      assert.deepEqual(result, {
+        id: rateLimited.id,
+        released: true,
+        resumed: false,
+      });
       const released = (worker as any).list()[0];
       assert.equal(released.claim, undefined);
       assert.deepEqual(released.vendorIssues, rateLimited.vendorIssues);
@@ -769,4 +781,27 @@ test("a source rate-limit stop releases its local claim without an issue record"
       );
     },
   });
+});
+
+test("vendor HTTP rate-limit persists a distinct typed issue and original claim without generation or finish", async () => {
+  const f = await fixture({ vendorRateLimit: true });
+  assert.equal(f.fetches, 1);
+  assert.equal(f.generations, 0);
+  assert.equal(f.notes, 0);
+  assert.equal(f.taskStatus, "Open");
+  assert.equal(f.status.state, "needs_attention");
+  assert.equal(f.status.vendorIssues[0].code, "rate_limited");
+  assert.deepEqual(f.status.vendorIssues[0].fetchFailures, [
+    {
+      url: "https://vendor.example/",
+      status: 429,
+      retryAfter: 61,
+      failure: "rate_limited",
+    },
+  ]);
+  assert.equal(
+    f.status.claim.runId,
+    f.calls.find((c) => c.name === "tasks.claim")!.args.runId,
+  );
+  assert.equal(f.calls.filter((c) => c.name === "tasks.finish").length, 0);
 });
