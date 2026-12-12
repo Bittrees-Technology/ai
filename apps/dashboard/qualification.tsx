@@ -1,3 +1,4 @@
+import { WorkflowPanel, useWorkflowStatus } from "./workflow-panel.js";
 import React, { useState, useEffect, useId } from "react";
 export function QualificationPanel({
   api,
@@ -9,8 +10,12 @@ export function QualificationPanel({
   profiles: { id: string; model: string }[];
 }) {
   const modelId = useId();
-  const [status, setStatus] = useState<any>(null),
-    [projects, setProjects] = useState<any[]>([]),
+  const panel = {
+    title: "Investor qualification",
+    ...useWorkflowStatus(api, "/v1/research/qualification", onError),
+  };
+  const { status, refresh } = panel;
+  const [projects, setProjects] = useState<any[] | null>(null),
     [project, setProject] = useState(""),
     [ctx, setCtx] = useState<any>(null),
     [selected, setSelected] = useState<string[]>([]),
@@ -19,14 +24,9 @@ export function QualificationPanel({
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState("");
   const [brief, setBrief] = useState("");
-  const refresh = async () =>
-    setStatus(await api("/v1/research/qualification"));
-  useEffect(() => {
-    void refresh().catch(onError);
-  }, []);
   useEffect(() => {
     if (!status?.jobs?.some((j: any) => j.state === "running")) return;
-    const t = setInterval(() => void refresh().catch(onError), 10000);
+    const t = setInterval(() => void refresh(true), 10000);
     return () => clearInterval(t);
   }, [status?.jobs?.some((j: any) => j.state === "running")]);
   const act = async (fn: () => Promise<void>) => {
@@ -64,14 +64,21 @@ export function QualificationPanel({
       .filter((u: any) => typeof u === "string" && u.startsWith("https://"));
     setUrls([...new Set(u)].slice(0, 100).join("\n"));
   };
-  if (!status?.available) return null;
+  if (!status) return <WorkflowPanel {...panel} />;
   const running = status.jobs.some((j: any) => j.state === "running");
   return (
-    <article
-      className="card crm-dataset-panel"
-      aria-label="Investor qualification"
+    <WorkflowPanel
+      {...panel}
+      empty={
+        projects?.length === 0
+          ? "No connected projects have qualification enabled. Enable it in CRM, then load connected projects again."
+          : !status.jobs.length && !ctx
+            ? projects
+              ? "Choose a project to preview people and labels."
+              : "No qualification runs yet. Load connected projects to get started."
+            : undefined
+      }
     >
-      <h3>Investor qualification</h3>
       <p>
         Research existing people on approved public sites using your local
         model. Saves evidence in your private dataset and updates only the CRM
@@ -100,7 +107,7 @@ export function QualificationPanel({
             }}
           >
             <option value="">Choose project</option>
-            {projects.map((p) => (
+            {projects?.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}
               </option>
@@ -314,6 +321,6 @@ export function QualificationPanel({
           </details>
         </section>
       ))}
-    </article>
+    </WorkflowPanel>
   );
 }

@@ -366,3 +366,138 @@ test("a delayed poll cannot replace a newer task snapshot after an action", asyn
       .getByRole("button", { name: /Second synthetic task/ }),
   ).toBeVisible();
 });
+
+test("workflow tools show progress, recover locally and focus only their first empty or failed result", async ({
+  page,
+}) => {
+  const reads: string[] = [];
+  let held: Route | undefined;
+  await fixture(page, async (route, path) => {
+    if (
+      ![
+        "/v1/crm-projects",
+        "/v1/research/qualification",
+        "/v1/research/investors",
+      ].includes(path)
+    )
+      return false;
+    reads.push(route.request().method() + " " + path);
+    held = route;
+    return true;
+  });
+  await page.getByRole("button", { name: "Workflows", exact: true }).click();
+  const chooser = page.getByLabel("Workflow", { exact: true });
+  for (const [tool, path, empty] of [
+    ["tasks", "/v1/crm-projects", "No projects"],
+    ["evidence", "/v1/research/qualification", "No qualification runs"],
+    ["discovery", "/v1/research/investors", "No research runs"],
+  ] as const) {
+    const panel = page.locator("article.crm-dataset-panel");
+    const heading = panel.getByRole("heading", { level: 3 });
+    const status = panel.locator('[aria-live="polite"]').first();
+    const result = { available: true, jobs: [], projects: [] };
+    reads.length = 0;
+    await chooser.focus();
+    await chooser.selectOption(tool);
+    await expect(panel).toHaveAttribute("aria-busy", "true");
+    await expect(status).toContainText("Loading");
+    await expect.poll(() => reads.length).toBe(1);
+    await deliver(page, held!, { error: "LOCAL_UNAVAILABLE" }, 503);
+    await expect(heading).toBeFocused();
+    await expect(status).toContainText("unavailable");
+    await panel.getByRole("button", { name: "Retry" }).click();
+    await expect.poll(() => reads.length).toBe(2);
+    await chooser.focus();
+    await deliver(page, held!, result);
+    await expect(status).toContainText(empty);
+    await expect(chooser).toBeFocused();
+    await expect(panel).toHaveAttribute("aria-busy", "false");
+    expect(reads).toEqual(["GET " + path, "GET " + path]);
+    await chooser.selectOption("");
+    await chooser.selectOption(tool);
+    await expect.poll(() => reads.length).toBe(3);
+    await deliver(page, held!, result);
+    await expect(heading).toBeFocused();
+  }
+});
+
+test("a memory failure leaves task and profile updates, selection and list position intact", async ({
+  page,
+}) => {
+  let failing = false;
+  let memoryReads = 0;
+  await fixture(page, async (route, path) => {
+    if (path === "/v1/memories" && failing) {
+      memoryReads++;
+      await route.fulfill({
+        status: 503,
+        json: { error: "LOCAL_UNAVAILABLE" },
+      });
+    } else if (path === "/v1/requests") {
+      const extra = Array.from({ length: 20 }, (_, i) => ({
+        ...tasks[0],
+        id: String(i),
+        input: { prompt: "Extra " + i },
+      }));
+      await route.fulfill({
+        json: {
+          items: [
+            ...tasks,
+            ...extra,
+            ...(failing
+              ? [{ ...tasks[0], id: "new", input: { prompt: "New arrival" } }]
+              : []),
+          ],
+        },
+      });
+    } else if (path === "/v1/profiles") {
+      await route.fulfill({
+        json: {
+          items: [
+            { id: "test", model: "First" },
+            { id: "other", model: failing ? "Updated" : "Second" },
+          ],
+        },
+      });
+    } else return false;
+    return true;
+  });
+  await select(page, "Second");
+  const profile = page.locator("#task-model-profile");
+  await profile.selectOption("other");
+  const list = page.locator(".tasklist");
+  await list.evaluate((element) => {
+    element.scrollTop = 100;
+  });
+  failing = true;
+  const banner = page.locator(".error");
+  await expect(banner).toHaveCount(1);
+  await expect(list).toContainText("New arrival");
+  await expect(profile).toContainText("Updated");
+  await expect(profile).toHaveValue("other");
+  await expect(page.locator(".detail")).toContainText("Second synthetic task");
+  expect(await list.evaluate((element) => element.scrollTop)).toBe(100);
+  await expect(banner.getByRole("button", { name: "Retry" })).toBeVisible();
+  await banner.getByRole("button", { name: "Dismiss" }).click();
+  const count = memoryReads;
+  await expect.poll(() => memoryReads).toBeGreaterThan(count);
+  await expect(banner).toHaveCount(0);
+});
+
+for (const [code, destination] of [
+  ["CONNECTION_REQUIRED", "Connections"],
+  ["CONNECTION_EXPIRED", "Connections"],
+  ["MODEL_UNAVAILABLE", "Models"],
+] as const)
+  test(`one ${code} banner opens ${destination}`, async ({ page }) => {
+    await fixture(page, async (route, path) => {
+      if (path !== "/v1/memories") return false;
+      await route.fulfill({ status: 503, json: { error: code } });
+      return true;
+    });
+    const banner = page.locator(".error");
+    await expect(banner).toHaveCount(1);
+    await banner.getByRole("button", { name: "Open " + destination }).click();
+    await expect(page.locator("h1")).toHaveText(destination);
+    await expect(banner).toHaveCount(0);
+  });

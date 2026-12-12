@@ -1,19 +1,29 @@
+import { WorkflowPanel, useWorkflowStatus } from "./workflow-panel.js";
 import { CrmTaskEditor } from "./crm-task-editor.js";
 import React, { useState, useEffect } from "react";
 export function ProjectWorkPanel({ api, onError, profiles }: any) {
-  const [status, setStatus] = useState<any>(null),
-    [project, setProject] = useState(""),
+  const panel = {
+    title: "CRM project tasks",
+    ...useWorkflowStatus(api, "/v1/crm-projects", onError),
+  };
+  const { status, refresh, setStatus } = panel;
+  const [project, setProject] = useState(""),
     [profile, setProfile] = useState(""),
     [prompt, setPrompt] = useState(""),
     [busy, setBusy] = useState(false);
-  const refresh = async () => setStatus(await api("/v1/crm-projects"));
-  const refreshJobs = async () => {
-    const local = await api("/v1/crm-projects/status");
-    setStatus((previous: any) => ({ ...previous, ...local }));
-  };
-  useEffect(() => {
-    void refresh().catch(onError);
-  }, []);
+  function updateJobs(local: any) {
+    if (!local?.available || !Array.isArray(local.jobs))
+      throw Error("LOCAL_INVALID_RESPONSE");
+    // A late local poll cannot restore a panel without its project list.
+    setStatus(
+      (previous: any) =>
+        previous && {
+          ...previous,
+          jobs: local.jobs,
+          automatic: local.automatic,
+        },
+    );
+  }
   const running = status?.jobs?.some((j: any) => j.state === "running");
   useEffect(() => {
     if (!running && !status?.automatic?.enabled) return;
@@ -24,7 +34,7 @@ export function ProjectWorkPanel({ api, onError, profiles }: any) {
       inFlight = true;
       try {
         const local = await api("/v1/crm-projects/status");
-        if (active) setStatus((previous: any) => ({ ...previous, ...local }));
+        if (active) updateJobs(local);
       } catch (error) {
         if (active) onError(error);
       } finally {
@@ -44,7 +54,7 @@ export function ProjectWorkPanel({ api, onError, profiles }: any) {
     setBusy(true);
     try {
       await fn();
-      await refreshJobs();
+      updateJobs(await api("/v1/crm-projects/status"));
     } catch (e) {
       onError(e);
     } finally {
@@ -92,10 +102,18 @@ export function ProjectWorkPanel({ api, onError, profiles }: any) {
         : { enabled: false },
     );
   }
-  if (!status?.available) return null;
+  if (!status) return <WorkflowPanel {...panel} />;
   return (
-    <article className="card crm-dataset-panel" aria-label="CRM project tasks">
-      <h3>CRM project tasks</h3>
+    <WorkflowPanel
+      {...panel}
+      empty={
+        !status.projects.some((p: any) => p.tasks)
+          ? "No projects are connected for task work. Enable tasks for a project in CRM, then refresh connected projects."
+          : !status.jobs.length
+            ? "No task runs yet. Choose a project and model to plan or work on tasks."
+            : undefined
+      }
+    >
       <p>
         Plan tasks and complete drafts or reviews using your local model and
         connected project records. Results return to CRM automatically. This
@@ -109,7 +127,7 @@ export function ProjectWorkPanel({ api, onError, profiles }: any) {
       >
         Manage connected projects in CRM
       </a>
-      <button onClick={() => void act(refresh)}>
+      <button disabled={busy || panel.loading} onClick={() => void refresh()}>
         Refresh connected projects
       </button>
       <p role="status">
@@ -295,6 +313,6 @@ export function ProjectWorkPanel({ api, onError, profiles }: any) {
           </details>
         </section>
       ))}
-    </article>
+    </WorkflowPanel>
   );
 }
