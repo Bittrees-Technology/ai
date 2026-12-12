@@ -5,8 +5,10 @@ import {
   VendorReview as RealVendorReview,
   vendorMetadata,
   renderVendorReview,
+  deterministicVendorAnswer,
+  vendorCandidates,
 } from "../modules/research/vendor-review.js";
-import { publicPage } from "../modules/research/public-pages.js";
+import { pageText, publicPage } from "../modules/research/public-pages.js";
 import { EventEmitter } from "node:events";
 
 class VendorReview extends RealVendorReview {
@@ -52,6 +54,207 @@ const response = () => ({
         : "vendor-3",
     quote,
   })),
+});
+
+for (const price of [
+  "1.999 €",
+  "€1.999",
+  "USD 3078",
+  "3078.00 USD",
+  "1.999 &euro;",
+]) {
+  test(`deterministic price candidate preserves ${price}`, () => {
+    const text = pageText(
+      `<title>Example Miner 200TH</title><p>Price ${price}.</p>`,
+    );
+    const source = {
+      id: "product",
+      url: "https://vendor.example/products/miner",
+      text,
+      retrievedAt: "2026-12-12T00:00:00.000Z",
+      headings: ["Example Miner 200TH"],
+    };
+    const evidence = {
+      sources: [source],
+      productIds: [source.id],
+      unavailable: [],
+    };
+    const answer = deterministicVendorAnswer(metadata(), evidence)!;
+    assert.ok(answer);
+    assert.equal(
+      answer.excerpts.find((e) => e.field === "productIdentity")!.quote,
+      "Example Miner 200TH",
+    );
+    assert.ok(answer.excerpts.some((e) => e.field === "price"));
+    for (const e of answer.excerpts) {
+      assert.ok(text.includes(e.quote));
+      assert.ok(e.quote.length <= 300);
+    }
+    const note = renderVendorReview({ excerpts: [] }, metadata(), evidence);
+    assert.ok(note.includes(pageText(price)));
+    assert.ok(note.includes(source.url));
+    assert.ok(note.includes(source.retrievedAt));
+  });
+}
+
+test("paraphrased, oversized, malformed and wrong-source model quotes recover using exact static evidence", () => {
+  const source = {
+    id: "product",
+    url: "https://vendor.example/products/miner",
+    text: product,
+    retrievedAt: "now",
+  };
+  const evidence = {
+    sources: [source],
+    productIds: [source.id],
+    unavailable: [],
+  };
+  for (const raw of [
+    null,
+    {
+      excerpts: [
+        { field: "price", sourceId: "product", quote: "Only 1999 dollars" },
+      ],
+    },
+    {
+      excerpts: [
+        { field: "price", sourceId: "product", quote: "x".repeat(501) },
+      ],
+    },
+    {
+      excerpts: [
+        { field: "price", sourceId: "missing", quote: "Price USD 1999." },
+      ],
+    },
+  ]) {
+    const note = renderVendorReview(raw, metadata(), evidence);
+    assert.match(note, /price: “Price USD 1999\./);
+    assert.ok(!note.includes("Only 1999 dollars"));
+    assert.ok(!note.includes("x".repeat(501)));
+  }
+});
+
+test("missing support and split-page evidence hold; same-page specifications can replace price", () => {
+  const source = {
+    id: "identity",
+    url: "https://vendor.example/products/miner",
+    text: "Example Miner 200TH. Coming soon.",
+    retrievedAt: "now",
+  };
+  const evidence = {
+    sources: [source],
+    productIds: [source.id],
+    unavailable: [],
+  };
+  assert.equal(deterministicVendorAnswer(metadata(), evidence), undefined);
+  assert.throws(
+    () => renderVendorReview({ excerpts: [] }, metadata(), evidence),
+    /no_static_evidence/,
+  );
+  evidence.sources.push({
+    ...source,
+    id: "price",
+    text: "Price USD 1999.",
+    url: "https://vendor.example/products/other",
+  });
+  evidence.productIds.push("price");
+  assert.equal(deterministicVendorAnswer(metadata(), evidence), undefined);
+  assert.throws(
+    () =>
+      renderVendorReview(
+        {
+          excerpts: [
+            {
+              field: "productIdentity",
+              sourceId: "identity",
+              quote: "Example Miner 200TH",
+            },
+            { field: "price", sourceId: "price", quote: "Price USD 1999." },
+          ],
+        },
+        metadata(),
+        evidence,
+      ),
+    /no_static_evidence/,
+  );
+  source.text = "Example Miner 200TH. 3200 watts, 32 GB RAM.";
+  const note = renderVendorReview({ excerpts: [] }, metadata(), evidence);
+  assert.match(
+    note,
+    /specifications: “Example Miner 200TH\. 3200 watts, 32 GB RAM\./,
+  );
+  assert.match(note, /Unresolved fields: price/);
+});
+
+test("long flattened pages retain exact bounded windows and cannot synthesize a title", () => {
+  const source = {
+    id: "product",
+    url: "https://vendor.example/products/miner",
+    retrievedAt: "now",
+    text: `${"navigation ".repeat(50)}Example Miner 200TH Price USD 1999 ${"description ".repeat(50)}`,
+    headings: ["Invented Example Miner 200TH"],
+  };
+  const answer = vendorCandidates(source, metadata());
+  assert.ok(answer.excerpts.some((e) => e.field === "productIdentity"));
+  assert.ok(answer.excerpts.some((e) => e.field === "price"));
+  for (const { quote } of answer.excerpts) {
+    assert.ok(source.text.includes(quote));
+    assert.ok(quote.length <= 300);
+    assert.ok(!quote.includes("Invented"));
+  }
+});
+
+test("identity prefers exact title/H1 and refuses tokens separated beyond the candidate bound", () => {
+  const source = {
+    id: "product",
+    url: "https://vendor.example/products/miner",
+    retrievedAt: "now",
+    text: "Buy Example Miner 200TH here. Example Miner 200TH. Price USD 1999.",
+    headings: ["Buy Example Miner 200TH here."],
+  };
+  assert.equal(
+    vendorCandidates(source, metadata()).excerpts.find(
+      (e) => e.field === "productIdentity",
+    )!.quote,
+    source.headings[0],
+  );
+  source.text = `Example Miner ${"filler ".repeat(60)}200TH. Price USD 1999.`;
+  assert.ok(
+    !vendorCandidates(source, metadata()).excerpts.some(
+      (e) => e.field === "productIdentity",
+    ),
+  );
+});
+
+test("invalid optional source attribution cannot enter a deterministic note", () => {
+  const source = {
+    id: "product",
+    url: "https://vendor.example/products/miner",
+    text: product,
+    retrievedAt: "now",
+  };
+  const contact = {
+    ...source,
+    id: "contact",
+    url: "https://vendor.example/contact",
+    text: "Contact sales@vendor.example.",
+  };
+  const evidence = {
+    sources: [source, contact],
+    productIds: [source.id],
+    unavailable: [],
+  };
+  for (const sourceId of ["product", "missing"]) {
+    const note = renderVendorReview(
+      {
+        excerpts: [{ field: "businessContact", sourceId, quote: contact.text }],
+      },
+      metadata(),
+      evidence,
+    );
+    assert.ok(!note.includes("sales@vendor.example"));
+    assert.match(note, /Unresolved fields:.*businessContact/);
+  }
 });
 async function pages(options: { product?: string; policy?: boolean } = {}) {
   const calls: string[] = [];
@@ -126,7 +329,7 @@ for (const [vendorName, productName] of [
     assert.match(note, /Dealer terms and actual stock/);
   });
 }
-test("exact contiguous quotes are required and invented or mislabelled model output is rejected", async () => {
+test("invalid model quotations fall back to exact candidates and optional fields stay unresolved", async () => {
   const { evidence } = await pages();
   assert.match(
     renderVendorReview(response(), metadata(), evidence),
@@ -140,16 +343,15 @@ test("exact contiguous quotes are required and invented or mislabelled model out
   ]) {
     const answer = response();
     answer.excerpts[1]!.quote = quote;
-    assert.throws(
-      () => renderVendorReview(answer, metadata(), evidence),
-      /did not match/,
-    );
+    const note = renderVendorReview(answer, metadata(), evidence);
+    assert.match(note, /Price USD 1999/);
+    assert.ok(!note.includes(`“${quote}”`));
   }
   const answer = response();
   answer.excerpts[3]!.quote = body.warranty;
-  assert.throws(
-    () => renderVendorReview(answer, metadata(), evidence),
-    /does not support/,
+  assert.match(
+    renderVendorReview(answer, metadata(), evidence),
+    /Unresolved fields:.*shippingNevada/,
   );
   evidence.sources[2]!.text +=
     " Our office is in Nevada. We ship internationally.";
@@ -159,10 +361,9 @@ test("exact contiguous quotes are required and invented or mislabelled model out
   ]) {
     const wrongShipping = response();
     wrongShipping.excerpts[3]!.quote = quote;
-    assert.throws(
-      () => renderVendorReview(wrongShipping, metadata(), evidence),
-      /does not support/,
-    );
+    const note = renderVendorReview(wrongShipping, metadata(), evidence);
+    assert.match(note, /Unresolved fields:.*shippingNevada/);
+    assert.ok(!note.includes(`“${quote}”`));
   }
 });
 test("missing product and missing price/spec evidence cannot complete a review", async () => {
@@ -224,7 +425,7 @@ test("missing product and missing price/spec evidence cannot complete a review",
     metadata(),
     valid.evidence,
   );
-  assert.match(note, /Unresolved fields: price/);
+  assert.match(note, /price: “Price USD 1999/);
 });
 test("no shipping page leaves shipping unresolved and generic international wording proves neither destination", async () => {
   const { evidence, calls } = await pages({ policy: false });

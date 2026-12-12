@@ -16,6 +16,7 @@ async function fixture(
     wrongClaim?: boolean;
     invented?: boolean;
     missing?: boolean;
+    noEvidence?: boolean;
     lostReply?: boolean;
     unsupportedClaim?: boolean;
     automatic?: boolean;
@@ -288,7 +289,9 @@ async function fixture(
           ? "Home"
           : options.missing
             ? "Other product"
-            : "Example Miner 200TH. Price USD 100.",
+            : options.noEvidence
+              ? "Example Miner 200TH. Coming soon."
+              : "Example Miner 200TH. Price USD 100.",
         links: [new URL("/products/miner", url).href],
       };
     },
@@ -398,7 +401,7 @@ async function fixture(
 test("vendor worker claims exact eligible task and finishes one result despite repeated inventory", async () => {
   const f = await fixture();
   assert.equal(f.notes, 1);
-  assert.equal(f.generations, 1);
+  assert.equal(f.generations, 0);
   assert.equal(f.calls.filter((c) => c.name === "tasks.claim").length, 1);
   assert.equal(f.calls.filter((c) => c.name === "tasks.finish").length, 1);
   assert.match(
@@ -409,7 +412,7 @@ test("vendor worker claims exact eligible task and finishes one result despite r
 test("automatic vendor source uncertainty holds the original pending finish for review", async () => {
   const f = await fixture({ lostReply: true, automatic: true });
   assert.equal(f.notes, 1);
-  assert.equal(f.generations, 1);
+  assert.equal(f.generations, 0);
   assert.equal(f.status.state, "needs_attention");
   assert.equal(f.status.pendingSaves, 1);
   assert.equal(f.calls.filter((c) => c.name === "tasks.finish").length, 1);
@@ -445,11 +448,11 @@ test("an unsupported exact claim selector holds without an unfiltered fallback",
   assert.match(f.status.error, /selector unsupported/);
   assert.equal(f.status.claim.runId, claims[0]!.args.runId);
 });
-test("substituted claim, missing product and invented quote remain Open with a durable held issue", async () => {
+test("substituted claim, missing product and missing support remain Open with a durable held issue", async () => {
   for (const options of [
     { wrongClaim: true },
     { missing: true },
-    { invented: true },
+    { noEvidence: true },
   ]) {
     const f = await fixture(options);
     assert.equal(f.taskStatus, "Open");
@@ -468,7 +471,7 @@ test("lost finish reply reconciles the original run after restart without anothe
   const writes = f.calls.filter((c) => c.name === "tasks.finish");
   assert.equal(writes.length, 2);
   assert.equal(writes[0]!.args.runId, writes[1]!.args.runId);
-  assert.equal(f.generations, 1);
+  assert.equal(f.generations, 0);
   assert.equal(f.notes, 1);
   assert.equal(f.status.pendingSaves, 0);
 });
@@ -548,8 +551,8 @@ const conflict = (error: any) => error.code === "CONFLICT";
 test("reviewed release clears only an expired claim and preserves Open task, issue, version and receipts", async () => {
   for (const failure of [
     { missing: true },
-    { invented: true },
-    { capacity: true },
+    { noEvidence: true },
+    { capacity: true, noEvidence: true },
   ]) {
     await fixture({
       ...failure,
@@ -925,14 +928,30 @@ test("automatic waiting job resumes after cooldown with same operation and no fi
   assert.equal(f.notes, 1);
   assert.equal(f.status.vendorIssues, undefined);
 });
-test("oversized model quote yields a field-specific hold without saving", async () => {
-  const f = await fixture({ longQuote: true });
-  assert.equal(f.notes, 0);
+test("deterministic evidence bypasses paraphrasing, oversized output and unavailable inference", async () => {
+  for (const options of [
+    { invented: true },
+    { longQuote: true },
+    { capacity: true },
+  ]) {
+    const f = await fixture(options);
+    assert.equal(f.taskStatus, "Done");
+    assert.equal(f.generations, 0);
+    assert.equal(f.notes, 1);
+    const result = f.calls.find((c) => c.name === "tasks.finish")!.args.result;
+    assert.match(result, /Price USD 100/);
+    assert.ok(result.length <= 3500);
+    assert.equal(f.status.vendorIssues?.length ?? 0, 0);
+  }
+});
+
+test("oversized model output without static support holds with a distinct evidence reason", async () => {
+  const f = await fixture({ noEvidence: true, longQuote: true });
   assert.equal(f.taskStatus, "Open");
-  assert.match(
-    f.status.vendorIssues[0].error,
-    /excerpts.0.quote: too_big \(maximum 500\)/,
-  );
+  assert.equal(f.notes, 0);
+  assert.equal(f.generations, 1);
+  assert.match(f.status.vendorIssues[0].error, /no_static_evidence/);
+  assert.match(f.status.vendorIssues[0].error, /excerpts.0.quote: too_big/);
 });
 
 test("durable automatic cooldown resumes after restart without resetting retry or request budget", async () => {

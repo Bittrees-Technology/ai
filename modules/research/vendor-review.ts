@@ -152,7 +152,13 @@ function neededPolicy(url: string, requested: string[]) {
     return /tax|polic|terms/i.test(path);
   });
 }
-type Source = { id: string; url: string; text: string; retrievedAt: string };
+type Source = {
+  id: string;
+  url: string;
+  text: string;
+  retrievedAt: string;
+  headings?: string[];
+};
 export type VendorFetchFailure = {
   url: string;
   status: number | null;
@@ -513,11 +519,7 @@ export class VendorReview {
           neededPolicy(entry.url, requested)
         ) &&
         sources.some(
-          (s) =>
-            productIds.includes(s.id) &&
-            matchesProduct(s.text, input) &&
-            (vendorFieldPatterns.price!.test(s.text) ||
-              vendorFieldPatterns.specifications!.test(s.text)),
+          (s) => productIds.includes(s.id) && hasVendorCandidates(s, input),
         )
       )
         continue;
@@ -807,6 +809,7 @@ export class VendorReview {
         id: `vendor-${sources.length + 1}`,
         url: page.url,
         text: page.text,
+        headings: page.headings,
         retrievedAt: new Date(
           cached ? cached.expires - CACHE_TTL : this.now(),
         ).toISOString(),
@@ -814,9 +817,10 @@ export class VendorReview {
       sources.push(source);
       const pathname = new URL(page.url).pathname;
       if (
-        matchesProduct(slugText(pathname), input) ||
-        detailPath.test(pathname) ||
-        matchesProduct(page.text, input)
+        (!policyPath.test(pathname) || detailPath.test(pathname)) &&
+        (matchesProduct(slugText(pathname), input) ||
+          detailPath.test(pathname) ||
+          matchesProduct(page.text, input))
       )
         productIds.push(source.id);
       // Only the canonical homepage and at most two collection/category pages expand.
@@ -852,11 +856,7 @@ export class VendorReview {
     }
     check();
     const staticEvidence = sources.some(
-      (s) =>
-        productIds.includes(s.id) &&
-        matchesProduct(s.text, input) &&
-        (vendorFieldPatterns.price!.test(s.text) ||
-          vendorFieldPatterns.specifications!.test(s.text)),
+      (s) => productIds.includes(s.id) && hasVendorCandidates(s, input),
     );
     if (sources.some((s) => structuredURLs.has(s.url)) && !staticEvidence)
       throw new VendorFetchIssue("structured_only_evidence", failures);
@@ -914,9 +914,9 @@ export const normalizeVendorQuote = (s: string) =>
     .replace(/[‐‑‒–—−]/g, "-");
 const vendorFieldPatterns: Record<string, RegExp> = {
   price:
-    /(?:[$€£¥]|\b(?:USD|EUR|GBP|MXN|CAD|AUD)\b).*\d|\d.*\b(?:USD|EUR|GBP|MXN|CAD|AUD)\b/i,
+    /(?:[$€£¥]|\b(?:USD|EUR|GBP|MXN|CAD|AUD)\b)\s*\d[\d.,]*(?:[ \u00a0]\d{3})*|\d[\d.,]*(?:[ \u00a0]\d{3})*\s*(?:[$€£¥]|\b(?:USD|EUR|GBP|MXN|CAD|AUD)\b)/i,
   specifications:
-    /\d.*(?:\b(?:GB|TB|RAM|CPU|GPU|Xeon|watts?|hashrate|specifications?)\b|[TGM]H\s*\/\s*s)/i,
+    /\b(?:GB|TB|RAM|CPU|GPU|Xeon|watts?|hashrate)\b|\d\s*(?:[TGM]H\s*\/\s*s|W\b|GB\b|TB\b)/i,
   shippingNevada: /\b(?:Nevada|NV)\b/i,
   shippingPortugal: /\bPortugal\b/i,
   taxes: /\b(?:tax(?:es)?|VAT|IVA|MwSt)\b/i,
@@ -924,7 +924,166 @@ const vendorFieldPatterns: Record<string, RegExp> = {
   businessContact: /@|\b(?:phone|contact|tel|address)\b/i,
 };
 
+type VendorAnswer = z.infer<typeof vendorAnswerSchema>;
+type CandidateField = "productIdentity" | "price" | "specifications";
+const priceContext = /\b(?:price|cost|sale|from|pre[çc]o|precio|preis|prix)\b/i;
+
+/** All candidates are slices of one canonical static page, never joined quotations. */
+export function vendorCandidates(
+  source: Source,
+  metadata: unknown,
+): VendorAnswer {
+  const input = vendorMetadata(metadata);
+  const best = new Map<CandidateField, string>();
+  const consider = (quote: string, protectedFields?: Set<CandidateField>) => {
+    if (!quote || quote.length > 300) return;
+    const identity = matchesProduct(quote, input);
+    for (const [field, valid] of [
+      ["productIdentity", identity],
+      [
+        "price",
+        vendorFieldPatterns.price!.test(quote) &&
+          (identity || priceContext.test(quote)),
+      ],
+      [
+        "specifications",
+        identity && vendorFieldPatterns.specifications!.test(quote),
+      ],
+    ] as const) {
+      if (
+        valid &&
+        !protectedFields?.has(field) &&
+        (!best.has(field) || quote.length < best.get(field)!.length)
+      )
+        best.set(field, quote);
+    }
+  };
+  // Sentence/line boundaries preserve decimals and the exact intervening text.
+  const starts = [0];
+  for (const match of source.text.matchAll(/[.!?](?=\s|$)|\n+/g)) {
+    const end = match.index + match[0].length;
+    // Include adjacent sentences when product tokens and specifications are split.
+    for (let i = starts.length - 1; i >= 0; i--) {
+      if (end - starts[i]! > 302) break;
+      consider(source.text.slice(starts[i], end).trim());
+    }
+    starts.push(end);
+  }
+  for (let i = starts.length - 1; i >= 0; i--) {
+    if (source.text.length - starts[i]! > 302) break;
+    consider(source.text.slice(starts[i]).trim());
+  }
+  // Flattened HTML can contain a single long line. Inspect bounded word windows
+  // only for fields lacking a sentence candidate; no truncation of model quotes.
+  const sentenceFields = new Set(best.keys());
+  if (best.size < 3) {
+    const words = [...source.text.matchAll(/\S+/g)];
+    let end = 0;
+    for (let start = 0; start < words.length; start++) {
+      end = Math.max(end, start);
+      while (
+        end + 1 < words.length &&
+        words[end + 1]!.index +
+          words[end + 1]![0].length -
+          words[start]!.index <=
+          300
+      )
+        end++;
+      consider(
+        source.text.slice(
+          words[start]!.index,
+          words[end]!.index + words[end]![0].length,
+        ),
+        sentenceFields,
+      );
+    }
+  }
+  const heading = source.headings
+    ?.filter(
+      (s) =>
+        s.length <= 300 && source.text.includes(s) && matchesProduct(s, input),
+    )
+    .sort((a, b) => a.length - b.length)[0];
+  if (heading) best.set("productIdentity", heading);
+  return {
+    excerpts: [...best].map(([field, quote]) => ({
+      field,
+      sourceId: source.id,
+      quote,
+    })),
+  };
+}
+
+function hasVendorCandidates(source: Source, input: Metadata) {
+  const { excerpts } = vendorCandidates(source, input);
+  return (
+    excerpts.some((e) => e.field === "productIdentity") &&
+    excerpts.some((e) => e.field === "price" || e.field === "specifications")
+  );
+}
+
+/** Never combine identity and support from different product pages. */
+export function deterministicVendorAnswer(
+  metadata: unknown,
+  pages: VendorPages,
+) {
+  for (const source of pages.sources) {
+    if (!pages.productIds.includes(source.id)) continue;
+    const answer = vendorCandidates(source, metadata);
+    if (
+      answer.excerpts.some((e) => e.field === "productIdentity") &&
+      answer.excerpts.some(
+        (e) => e.field === "price" || e.field === "specifications",
+      )
+    )
+      return answer;
+  }
+  return undefined;
+}
+
 export function renderVendorReview(
+  raw: unknown,
+  metadata: unknown,
+  pages: VendorPages,
+) {
+  const deterministic = deterministicVendorAnswer(metadata, pages);
+  if (!deterministic) {
+    try {
+      return renderValidatedVendorReview(raw, metadata, pages);
+    } catch (error) {
+      throw Error(
+        `Vendor no_static_evidence: no valid same-page identity plus price/specification candidate; ${vendorOutputHold(error)}`,
+      );
+    }
+  }
+  const excerpts = [...deterministic.excerpts];
+  const parsed = vendorAnswerSchema.safeParse(raw);
+  if (parsed.success) {
+    for (const item of parsed.data.excerpts) {
+      if (
+        item.field === "productIdentity" ||
+        item.field === "price" ||
+        item.field === "specifications"
+      )
+        continue;
+      // Optional model evidence is admitted only by the same exact quote/field
+      // validator, including the final note limit. Bad optional evidence is omitted.
+      try {
+        renderValidatedVendorReview(
+          { excerpts: [...excerpts, item] },
+          metadata,
+          pages,
+        );
+        excerpts.push(item);
+      } catch {
+        /* Leave this optional field unresolved. */
+      }
+    }
+  }
+  return renderValidatedVendorReview({ excerpts }, metadata, pages);
+}
+
+function renderValidatedVendorReview(
   raw: unknown,
   metadata: unknown,
   pages: VendorPages,

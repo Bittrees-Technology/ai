@@ -59,6 +59,8 @@ export type PublicPage = {
   url: string;
   text: string;
   links: string[];
+  /** Exact title/H1 text, used only when it also occurs in the extracted text. */
+  headings?: string[];
   platform?: "shopify" | "woocommerce";
 };
 export type FetchFailure =
@@ -309,6 +311,10 @@ export async function publicPageOutcome(
       page: {
         url: url.href,
         text: pageText(html),
+        headings: [...html.matchAll(/<(title|h1)\b[^>]*>([\s\S]*?)<\/\1>/gi)]
+          .slice(0, 20)
+          .map((m) => pageText(m[2]!))
+          .filter(Boolean),
         ...(platform ? { platform } : {}),
         links: [...new Set(links)].slice(0, options.maxLinks ?? 30),
       },
