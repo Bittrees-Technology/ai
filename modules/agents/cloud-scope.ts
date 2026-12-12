@@ -1,3 +1,4 @@
+import type { ConnectionView } from "./connection-contract.js";
 /** Stable disclosure text shared by the UI and execution boundary. */
 export function cloudExportText(
   profile: {
@@ -9,12 +10,23 @@ export function cloudExportText(
     knowledge: { name: string; text: string }[];
   },
   instruction: string,
+  connection?: ConnectionView,
 ) {
   return JSON.stringify(
     {
       agentId: profile.id,
       agentName: profile.name,
-      model: profile.modelProfileId,
+      model: connection?.status.model ?? profile.modelProfileId,
+      ...(connection
+        ? {
+            connection: {
+              id: connection.id,
+              revision: connection.status.revision,
+              provider: connection.status.provider,
+              maxPricePerMillionUSD: connection.status.maxPricePerMillionUSD,
+            },
+          }
+        : {}),
       role: profile.role,
       methodology: profile.methodology,
       knowledge: profile.knowledge,

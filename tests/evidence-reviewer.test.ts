@@ -654,3 +654,17 @@ test("malformed output and provider errors expose only a fixed review failure", 
     }
   }
 });
+
+test("independent reviewer rejects remote runtime and provider fields before inference", async () => {
+  for (const patch of [{ runtime: "openrouter" }, { provider: "openrouter" }]) {
+    const f = fixture();
+    try {
+      Object.assign(f.selection.profile, patch);
+      f.authorize();
+      await assert.rejects(f.review());
+      assert.deepEqual(f.calls(), { pins: 0, models: 0 });
+    } finally {
+      f.close();
+    }
+  }
+});

@@ -1,12 +1,18 @@
 import { createServer } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
-import { cloudModel, keyInput } from "./cloud-connection.js";
+import {
+  cloudModel,
+  keyInput,
+  connectionPolicy,
+  validatePolicy,
+} from "./connection-contract.js";
 import { OpenRouter } from "./openrouter.js";
 const input = z.discriminatedUnion("action", [
-  keyInput.extend({ action: z.literal("check") }),
+  keyInput.extend({ action: z.literal("check"), ...connectionPolicy.shape }),
   keyInput.extend({
     action: z.literal("generate"),
+    ...connectionPolicy.shape,
     operationId: z.uuid(),
     prompt: z.string().min(1).max(30000),
   }),
@@ -17,35 +23,65 @@ async function json(
   key: string,
   signal: AbortSignal,
 ) {
-  const r = await request("https://openrouter.ai/api/v1/" + path, {
-    redirect: "error",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
-    headers: { authorization: "Bearer " + key },
-  });
-  if (!r.ok) {
-    await r.body?.cancel();
-    throw Error("OpenRouter account check unavailable");
+  try {
+    const r = await request("https://openrouter.ai/api/v1/" + path, {
+      redirect: "error",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+      headers: { authorization: "Bearer " + key },
+    });
+    if (!r.ok) {
+      await r.body?.cancel();
+      throw Error("OpenRouter account check unavailable");
+    }
+    if (!r.body) throw Error("Missing account receipt");
+    let bytes = 0;
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of r.body) {
+      bytes += chunk.length;
+      if (bytes > 2_000_000) throw Error("Account receipt too large");
+      chunks.push(chunk);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString());
+  } catch {
+    throw Error("OpenRouter eligibility could not be confirmed");
   }
-  if (!r.body) throw Error("Missing account receipt");
-  let bytes = 0;
-  const chunks: Uint8Array[] = [];
-  for await (const chunk of r.body) {
-    bytes += chunk.length;
-    if (bytes > 2_000_000) throw Error("Account receipt too large");
-    chunks.push(chunk);
-  }
-  return JSON.parse(Buffer.concat(chunks).toString());
 }
 export async function cloudReadiness(
   key: string,
   signal: AbortSignal,
   request: typeof fetch = fetch,
+  policy: { model: string; maxPricePerMillionUSD: number } = {
+    model: cloudModel,
+    maxPricePerMillionUSD: 0,
+  },
 ) {
+  // Validate before any account request, including the zero-ceiling paid-model rejection.
+  const { model, maxPricePerMillionUSD: cap } = validatePolicy(policy);
+  if (!keyInput.safeParse({ apiKey: key }).success)
+    throw Error("Invalid OpenRouter key");
   const k = await json(request, "key", key, signal);
-  if (k.data?.limit !== 0 || k.data?.limit_reset != null)
+  const keyData = z
+    .object({
+      limit: z.number().finite().nonnegative().nullable(),
+      limit_remaining: z.number().finite().nonnegative().nullable().optional(),
+    })
+    .safeParse(k.data);
+  if (!keyData.success)
+    return { ready: false as const, reason: "Key allowance is unavailable." };
+  if (cap === 0 && (k.data?.limit !== 0 || k.data?.limit_reset != null))
     return {
-      ready: false,
-      reason: "The dedicated key must have a zero-dollar lifetime cap.",
+      ready: false as const,
+      reason: "Free connections require a zero-dollar lifetime key cap.",
+    };
+  if (
+    cap > 0 &&
+    (k.data?.limit_remaining === 0 ||
+      (k.data?.limit != null &&
+        (!Number.isFinite(k.data.limit) || k.data.limit <= 0)))
+  )
+    return {
+      ready: false as const,
+      reason: "Paid key allowance is unavailable.",
     };
   const credits = await json(request, "credits", key, signal);
   const amounts = z
@@ -57,39 +93,64 @@ export async function cloudReadiness(
   const balance = amounts.success
     ? amounts.data.total_credits - amounts.data.total_usage
     : NaN;
-  if (!Number.isFinite(balance) || balance < 0)
+  if (!Number.isFinite(balance) || balance < 0 || (cap > 0 && balance <= 0))
     return {
-      ready: false,
+      ready: false as const,
       reason:
-        "OpenRouter account balance is negative or unavailable. No inference was sent.",
+        "Account balance is unavailable or insufficient. No inference sent.",
     };
   const catalog = await json(request, "endpoints/zdr", key, signal);
-  const endpoint = catalog.data?.find(
-    (e: any) =>
-      e.model_id === cloudModel &&
-      e.tag === "phala" &&
-      e.status === 0 &&
-      e.pricing?.prompt != null &&
-      e.pricing?.completion != null &&
-      ["prompt", "completion", "request"].every(
-        (p) => Number(e.pricing?.[p] ?? 0) === 0,
-      ),
-  );
-  if (!endpoint)
+  const eligible = Array.isArray(catalog.data)
+    ? catalog.data.filter((e: any) => {
+        if (
+          e.model_id !== model ||
+          e.status !== 0 ||
+          !/^[a-zA-Z0-9_./-]{1,128}$/.test(e.tag ?? "") ||
+          !z.string().min(1).max(128).safeParse(e.provider_name).success ||
+          String(e.tag).includes("sk-or-v1-") ||
+          String(e.provider_name).includes("sk-or-v1-") ||
+          (model === cloudModel && e.tag !== "phala") ||
+          e.pricing?.prompt == null ||
+          e.pricing?.completion == null
+        )
+          return false;
+        return Object.entries(e.pricing).every(([name, value]) => {
+          if (
+            (typeof value !== "string" && typeof value !== "number") ||
+            value === ""
+          )
+            return false;
+          const price = Number(value);
+          return (
+            Number.isFinite(price) &&
+            price >= 0 &&
+            price <=
+              (["prompt", "completion"].includes(name) ? cap / 1_000_000 : 0)
+          );
+        });
+      })
+    : [];
+  eligible.sort((a: any, b: any) => String(a.tag).localeCompare(String(b.tag)));
+  if (!eligible.length)
     return {
-      ready: false,
+      ready: false as const,
       reason:
-        "The pinned free zero-retention provider is unavailable. No fallback is allowed.",
+        "No eligible ZDR endpoint within this ceiling; no fallback allowed.",
     };
-  if (k.data?.free_model_daily_requests?.remaining === 0)
-    return { ready: false, reason: "Free daily allowance is exhausted." };
+  if (
+    model.endsWith(":free") &&
+    k.data?.free_model_daily_requests?.remaining === 0
+  )
+    return {
+      ready: false as const,
+      reason: "Free daily allowance is exhausted.",
+    };
   return {
-    ready: true,
-    reason:
-      "Pinned free model and zero-retention provider eligible; live inference still requires task consent.",
-    model: cloudModel,
-    provider: "phala",
-    balanceUSD: balance,
+    ready: true as const,
+    model,
+    provider: String(eligible[0].tag),
+    upstreamProvider: String(eligible[0].provider_name),
+    reason: "Eligible endpoint; each inference requires task consent.",
   };
 }
 export function cloudHelper(token: string, request: typeof fetch = fetch) {
@@ -130,6 +191,10 @@ export function cloudHelper(token: string, request: typeof fetch = fetch) {
         if (Buffer.byteLength(text) > 40000) throw Error("Request too large");
       }
       const i = input.parse(JSON.parse(text));
+      validatePolicy({
+        model: i.model,
+        maxPricePerMillionUSD: i.maxPricePerMillionUSD,
+      });
       last = Date.now();
       if (i.action === "generate") {
         if (seen.has(i.operationId) || seen.size >= 10000)
@@ -140,6 +205,7 @@ export function cloudHelper(token: string, request: typeof fetch = fetch) {
         i.apiKey,
         controller.signal,
         request,
+        { model: i.model, maxPricePerMillionUSD: i.maxPricePerMillionUSD },
       );
       if (i.action === "check") {
         res.end(JSON.stringify(readiness));
@@ -151,14 +217,16 @@ export function cloudHelper(token: string, request: typeof fetch = fetch) {
       }
       const result = await new OpenRouter(request).generate(
         {
-          model: cloudModel,
+          model: i.model,
+          maxPricePerMillionUSD: i.maxPricePerMillionUSD,
           prompt: i.prompt,
           apiKey: i.apiKey,
-          provider: "phala",
+          provider: readiness.provider,
+          upstreamProvider: readiness.upstreamProvider,
           authorization: {
             networkAllowed: true,
             dataExportAllowed: true,
-            additionalSpendingUSD: 0,
+            additionalSpendingUSD: i.maxPricePerMillionUSD,
           },
         },
         controller.signal,

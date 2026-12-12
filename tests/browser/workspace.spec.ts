@@ -632,3 +632,125 @@ test("agents constrain workflow IDs and announce a pending assignment once", asy
   await expect(page.locator("main")).toHaveAttribute("aria-busy", "false");
   await expect(live).toBeEmpty();
 });
+
+test("profile cloud controls keep keys write-only and reset export consent on connection revision", async ({
+  page,
+}) => {
+  const profile = {
+    id: first,
+    name: "Cloud specialist",
+    role: "Review public material",
+    methodology: "Use supplied facts",
+    knowledge: [],
+    provider: "openrouter",
+    modelProfileId: "cloud-reference",
+  };
+  let connection: any;
+  const mutations: any[] = [];
+  const savedKey = "sk-or-v1-" + "a".repeat(64);
+  await fixture(page, async (route, path) => {
+    if (path === "/v1/agents") {
+      await route.fulfill({
+        json: {
+          queue: { waiting: [], history: [] },
+          profiles: [profile],
+          bindings: [],
+          drafts: [],
+          connections: connection ? [connection] : [],
+        },
+      });
+      return true;
+    }
+    if (path !== "/v1/agents/connections") return false;
+    const body = route.request().postDataJSON();
+    mutations.push(body);
+    if (route.request().method() === "POST") {
+      connection = {
+        id: body.id,
+        profileId: first,
+        status: {
+          hasKey: true,
+          model: body.model,
+          provider: "openrouter",
+          maxPricePerMillionUSD: body.maxPricePerMillionUSD,
+          enabled: false,
+          revision: first,
+          lastCheck: null,
+        },
+      };
+    } else {
+      connection.status = {
+        ...connection.status,
+        revision: body.action === "enable" ? second : first,
+        enabled: body.action === "enable",
+        lastCheck:
+          body.action === "check" || body.action === "enable"
+            ? { ready: true, checkedAt: Date.now() }
+            : null,
+      };
+    }
+    await route.fulfill({ json: connection });
+    return true;
+  });
+  await page.getByRole("button", { name: "Workflows", exact: true }).click();
+  await page.getByRole("button", { name: "Task queue & agents" }).click();
+  await page.getByLabel("Agent profile", { exact: true }).selectOption(first);
+  const panel = page.getByRole("region", {
+    name: "Profile OpenRouter connection",
+  });
+  await expect(panel).toBeVisible();
+  await panel.getByLabel("Connection model ID").fill("test/model:free");
+  await expect(
+    panel.getByLabel("Max price per million tokens (USD)"),
+  ).toHaveValue("0");
+  await panel.getByLabel(/I consent to this profile/).check();
+  await panel.getByLabel("OpenRouter API key").fill(savedKey);
+  await panel.getByRole("button", { name: "Save connection securely" }).click();
+  await expect(panel.getByLabel("OpenRouter API key")).toHaveValue("");
+  await expect(panel).toContainText("Disabled.");
+  expect(mutations[0]).toMatchObject({
+    profileId: first,
+    model: "test/model:free",
+    maxPricePerMillionUSD: 0,
+    consent: true,
+    apiKey: savedKey,
+  });
+  await panel
+    .getByRole("button", { name: "Check access (holds drafts)" })
+    .click();
+  await panel.getByRole("button", { name: "Enable connection" }).click();
+  await expect(panel).toContainText("Enabled.");
+  await page.getByLabel("Workflow identifier").selectOption("local-tasks");
+  await page
+    .getByLabel("Task instructions", { exact: true })
+    .fill("Public synthetic draft");
+  const disclosure = page.getByText("Information proposed for cloud review", {
+    exact: true,
+  });
+  await disclosure.click();
+  await expect(page.getByText(/Exact export text SHA-256:/)).toContainText(
+    /[a-f0-9]{64}/,
+  );
+  const consent = page.getByLabel(/For this cloud draft/);
+  await consent.check();
+  await expect(
+    page.getByRole("button", { name: "Add to queue" }),
+  ).toBeEnabled();
+  await panel.getByRole("button", { name: "Disable connection" }).click();
+  await expect(consent).not.toBeChecked();
+  await expect(
+    page.getByRole("button", { name: "Add to queue" }),
+  ).toBeDisabled();
+  await panel
+    .getByLabel("OpenRouter API key")
+    .fill("sk-or-v1-" + "b".repeat(64));
+  await panel.getByRole("button", { name: "Rotate key" }).click();
+  await expect(panel.getByLabel("OpenRouter API key")).toHaveValue("");
+  await expect(page.locator("body")).not.toContainText(savedKey);
+  expect(mutations.map((m) => m.action).filter(Boolean)).toEqual([
+    "check",
+    "enable",
+    "disable",
+    "rotate",
+  ]);
+});

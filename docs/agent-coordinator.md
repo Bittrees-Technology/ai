@@ -18,17 +18,51 @@ Remote inter-agent transport is prepared in `modules/agents/rest.ts` and `rest-s
 
 ## OpenRouter
 
-Transport prepared, not activated. No key reads, provider calls, automatic model fallback or network policy changes. Current prepared adapter accepts only explicitly selected `:free` model IDs with zero prompt/completion/request price ceilings, no provider fallbacks, required parameters and zero-data-retention routing. These filters are not evidence of the user's account billing controls; verify account allowance and hard-stop controls before any activation. Paid models require a separately approved maximum amount and duration.
+Prepared transport and configuration; no connection is activated by this feature.
+The launch-owned helper has fixed OpenRouter HTTPS egress. Its ephemeral token is
+separate from pairing and is passed only over the existing authenticated loopback
+boundary. It exits with the native app. The standalone launcher and offline
+sandbox are unchanged; installation and native startup verification remain
+separate from source/build validation.
 
-Source workflows cannot export their content to OpenRouter. A future explicit cloud draft approval must identify the selected model and exact task content; stored knowledge is not globally exportable. See the local cloud approval proposal for the pending boundary. Mock transport tests are not live cloud or remote-agent verification.
+### Per-profile connections (Phase 2.2)
 
-### Free-only OpenRouter connection
+Connections are separate from agent and local model profiles. `AgentProfile.provider`
+continues to select local or OpenRouter execution. For OpenRouter drafts, the
+profile's own enabled connection selects the actual model; `modelProfileId` is
+not a cloud credential or dispatch authority. Missing or disabled connections hold
+closed. Role seeding and local model defaults are unchanged.
 
-A dedicated cloud key is saved through the paired workspace password field into the existing encrypted local vault; no status endpoint returns it. The app checks the key's zero-dollar lifetime cap, account balance, free allowance and the pinned Phala zero-retention endpoint before enabling and again before every inference. Negative balance, missing eligibility or provider failure holds the task without paid fallback or automatic replay.
+Each connection has an immutable UUID and profile UUID, provider `openrouter`,
+explicit model, `maxPricePerMillionUSD` (default zero), `consent:true`, enabled
+state (initially false), opaque UUID revision and last eligibility check. One
+connection is allowed per profile. Keys must match `sk-or-v1-` followed by 32–128
+alphanumeric characters. The complete private row is sealed in the local vault
+with purpose `model-connection:<id>`; keys never enter profile records, status,
+model receipts, history or error messages. Provider responses are projected to
+bounded receipt fields and rejected if they reflect a credential. The old global
+connection row is preserved for recovery but is never inherited or activated;
+old `/v1/agents/cloud/*` mutations are removed.
 
-Only specialist drafts may use `xingchen-agi/xing4.0-29b-a4b:free` through Phala. Every cloud draft requires explicit approval of its task and selected profile context. Existing source-changing workflows remain local. The native cloud broker accepts only authenticated, bounded loopback requests for account checks and that fixed inference endpoint; it provides no general proxy, browser or command capability. The model/engine sandbox remains loopback-only. An owner may disable cloud execution at any time; this aborts active cloud requests and prevents further dispatch. Remote provider side effects already underway may still complete; such uncertain results are not retried automatically.
+Lifecycle in Workflows → Task queue & agents → Agent profiles: save an OpenRouter
+profile, enter its connection model, ceiling and explicit connection consent,
+then save its key securely. Check access, inspect readiness and explicitly enable
+within five minutes. Check, configure, rotate, disable and delete abort that
+connection's active requests; late replies and queued tasks are fenced by its
+revision. Checking starts with the connection disabled. Model/ceiling edits and
+rotation clear readiness and require a fresh check and explicit enablement.
+Updates carry the current revision so stale UI actions cannot replace new keys.
+Changes to one connection do not revoke another profile's connection.
 
-The broker key is ephemeral per native launch and distinct from workspace pairing. The broker exits with the native app. API credentials remain in the encrypted app vault, transit only over authenticated loopback and TLS to OpenRouter, and are never inherited as environment variables. A revoked or replaced configuration fences the returned result. Durable draft operation IDs prevent restart replay; interrupted operations remain held for review.
+Every cloud draft separately requires `cloudConsent:true` and `cloudContextHash`,
+the SHA-256 of the exact `cloudExportText(profile, instruction, connection)` UTF-8
+text shown in the disclosure. This binds the task, role, methodology, knowledge,
+connection ID/revision, provider, actual model and price ceiling. Changing any of
+these requires renewed task consent. The fixed specialist instruction wrapper is
+unchanged. Receipts contain a SHA-256 digest of the provider receipt, actual model
+and connection revision. Remote failure, mismatched model/provider, cancellation,
+authority change or uncertain completion holds without a retry, local fallback,
+another model or another connection.
 
 The standalone Mac launcher must use `cloud-launch.js` outside the model sandbox and forward only its validated loopback URL/token through the native host. Compile the unchanged sandbox and verify native startup before installation. No source grant, public listener, original recurring schedule change, or Acer change is part of this connector.
 
@@ -105,3 +139,68 @@ One engine remains serial under the existing whole-task coordinator. The registr
 does not create daemons or concurrency. Concurrency comes from separate role
 daemons, whose lifecycle and source scoping are outside this change. This release
 adds no dashboard UI, native installation, role activation or routing-default change.
+
+## Per-profile inference connections
+
+The companion remains offline. It sends bounded authenticated loopback requests
+to the existing launch-owned helper; only that helper can contact the fixed
+OpenRouter account/catalog and inference HTTPS endpoints. There are no generic
+base URLs, new fetch paths in the companion or model runtimes, sandbox changes,
+new listeners, installation steps or live activation in this phase. Source
+workflows, mail drafts and the independent evidence reviewer remain local-only.
+
+#### Spend policy
+
+Zero requires an explicit `:free` model **before any request**, a zero-dollar
+lifetime key cap, nonnegative account balance, available free allowance and a
+healthy zero-price ZDR endpoint. The original Xing model remains pinned to Phala.
+Other explicitly selected models use one eligible endpoint selected from the ZDR
+catalog, with only that provider allowed on the inference request. No endpoint
+retry occurs after failure.
+
+A positive ceiling (finite, at most USD 1000 per million tokens) permits a paid
+model after explicit connection consent, a positive account balance, current
+eligibility and separate task export approval. It does not change account billing
+settings or add credits. The helper rechecks eligibility before every inference.
+Catalog prompt/completion prices, expressed per token, must be at or below the
+configured ceiling divided by one million. Other nonzero or unknown charge
+categories hold closed. Every inference passes `provider.max_price.prompt` and
+`completion` in USD per million tokens, with request/image fees capped at zero,
+`data_collection:"deny"`, `zdr:true`, `allow_fallbacks:false`, one provider and
+`require_parameters:true`. Only bounded text input and up to 1500 output tokens
+are sent; there are no tools, plugins, search or automatic model routing.
+
+This is a **per-request token-rate ceiling**, not a dollar cap for the entire
+request and not a cumulative monthly budget. Cumulative monthly budgeting is not
+implemented. Repeated approved requests may accumulate charges. Provider pricing
+and ZDR enforcement still depend on OpenRouter honoring its routing contract;
+mock tests do not establish live billing/privacy acceptance. ZDR registry and
+account-level privacy settings must be verified before an owner activates a key.
+See [OpenRouter provider routing](https://openrouter.ai/docs/guides/routing/provider-selection)
+for price units and ZDR/account-setting semantics. The default remains disabled
+and zero-spend; no real connection was activated by this change.
+
+#### Local API shapes
+
+All routes retain existing pairing bearer authentication, exact loopback Host and
+Origin protection and no-store responses. Bodies are strict; no arbitrary URLs,
+headers, credential reads or commands are accepted. Generated schemas are in
+`contracts/model-connections-v1.json`.
+
+- `GET /v1/agents/connections` → `{items:[{id,profileId,status}]}`.
+- `POST /v1/agents/connections` → 201 `{id,profileId,status}`; body
+  `{id,profileId,provider:"openrouter",model,maxPricePerMillionUSD:0,consent:true,apiKey,enabled:false}`.
+  Ceiling and `enabled:false` may be omitted. The profile must already exist and
+  select OpenRouter.
+- `PUT /v1/agents/connections` → `{id,profileId,status}`; body
+  `{id,revision,action:"check"|"disable"}`, or `action:"enable",confirmed:true`,
+  or `action:"rotate",apiKey`, or
+  `action:"configure",model,maxPricePerMillionUSD,consent:true`.
+- `DELETE /v1/agents/connections` with `{id,revision}` → `{id,deleted:true}`.
+
+`status` contains only `hasKey`, `provider`, `model`, `maxPricePerMillionUSD`,
+`enabled`, `revision`, and `lastCheck` (`null` or `{ready,checkedAt}`). IDs are in
+the envelope for profile association; no saved key or provider-supplied error is
+returned. `/v1/agents` includes the same connection envelopes alongside profiles
+and draft receipts. Readiness is an observation, never activation or spending
+authority by itself.

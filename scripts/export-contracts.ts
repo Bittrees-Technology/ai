@@ -1,3 +1,4 @@
+import { connectionCreate, connectionUpdate, connectionDelete, connectionView } from "../modules/agents/connection-contract.js";
 import { mcpActorSchema, mcpDelegationRequestSchema, mcpDelegationApprovalSchema, mcpDelegationRedeemSchema, mcpDispatchSchema } from "../modules/remote/mcp-delegation-contracts.js";
 import {
   taskQuestionViewSchema,
@@ -158,4 +159,18 @@ writeFileSync("contracts/mcp-delegation-v1.json", JSON.stringify({
   schemas: Object.fromEntries(Object.entries({ actor: mcpActorSchema, request: mcpDelegationRequestSchema,
     approval: mcpDelegationApprovalSchema, redeem: mcpDelegationRedeemSchema, dispatch: mcpDispatchSchema,
   }).map(([name, schema]) => [name, z.toJSONSchema(schema)])),
+}, null, 2) + "\n");
+
+writeFileSync("contracts/model-connections-v1.json", JSON.stringify({
+  contractVersion: 1,
+  authority: "Paired local bearer and exact loopback origin protection; no external listener",
+  routes: {
+    "GET /v1/agents/connections": { response: "{items: connectionView[]}" },
+    "POST /v1/agents/connections": { request: "create", response: "connectionView", status: 201 },
+    "PUT /v1/agents/connections": { request: "update", response: "connectionView" },
+    "DELETE /v1/agents/connections": { request: "delete", response: "{id,deleted:true}" },
+  },
+  schemas: Object.fromEntries(Object.entries({ create: connectionCreate, update: connectionUpdate, delete: connectionDelete, connectionView })
+    .map(([name, schema]) => [name, z.toJSONSchema(schema)])),
+  rules: ["maxPricePerMillionUSD=0 requires :free before any request", "Updates require current revision", "Check, configure, rotate and disable abort requests and disable dispatch", "Enable requires confirmed:true and a successful check within five minutes", "Each draft requires cloudConsent and SHA-256 of exact cloudExportText including connection model, ceiling and revision", "No cumulative monthly budget; per-request token-rate ceiling only"],
 }, null, 2) + "\n");
