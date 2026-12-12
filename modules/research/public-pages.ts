@@ -88,6 +88,8 @@ export type PageOptions = {
   validateURL?: (raw: string) => URL;
   /** Runs before EACH network attempt, including redirects. */
   beforeRequest?: (url: URL) => Promise<void>;
+  /** Completion hook, including redirects/failures; vendor pacing is conservative from completion. */
+  afterRequest?: (url: URL) => void;
   now?: () => number;
   maxLinks?: number;
 };
@@ -221,6 +223,8 @@ export async function publicPageOutcome(
                 ? "size"
                 : "network",
       );
+    } finally {
+      options.afterRequest?.(url);
     }
     if ([301, 302, 303, 307, 308].includes(status!)) {
       if (!response.location || hop >= (options.maxRedirects ?? 2))

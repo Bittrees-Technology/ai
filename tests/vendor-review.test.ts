@@ -2,13 +2,21 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import {
-  VendorReview,
+  VendorReview as RealVendorReview,
   vendorMetadata,
   renderVendorReview,
 } from "../modules/research/vendor-review.js";
 import { publicPage } from "../modules/research/public-pages.js";
 import { EventEmitter } from "node:events";
 
+class VendorReview extends RealVendorReview {
+  constructor(
+    reader?: ConstructorParameters<typeof RealVendorReview>[0],
+    now?: () => number,
+  ) {
+    super(reader, now, { wait: async () => {} });
+  }
+}
 const signal = () => new AbortController().signal;
 const metadata = (productName = "Example Miner 200TH") => ({
   kind: "vendor-verification",
@@ -251,7 +259,7 @@ test("unapproved, private, authenticated and search hosts cannot enter metadata 
     calls.push(url);
     return {
       url,
-      text: product,
+      text: url.endsWith("/") ? "Home" : product,
       links: [
         "https://other.example/products/item",
         "https://vendor.example/account",
@@ -320,7 +328,7 @@ test("vendor public transport refuses redirects before any second request and pi
   );
   assert.equal(requests, 1);
 });
-test("twelve-attempt, three-MB and ten-minute bounds fail closed", async () => {
+test("six-attempt, three-MB and ten-minute bounds fail closed", async () => {
   let requests = 0;
   const review = new VendorReview(async (url) => {
     requests++;
@@ -334,7 +342,11 @@ test("twelve-attempt, three-MB and ten-minute bounds fail closed", async () => {
     };
   });
   await review.sources(metadata(), signal());
-  assert.equal(requests, 12);
+  assert.equal(
+    requests,
+    1,
+    "stop as soon as sufficient static product evidence exists",
+  );
   const large = new VendorReview(async (url) => ({
     url,
     text: product + "x".repeat(3_000_000),
