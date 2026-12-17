@@ -60,3 +60,25 @@ belong to explicitly prepared note journals. An old note reservation without
 a marker remains uncertain (receipt-only when already eligible); it is never
 silently migrated into a new admission. A prepared note journal with a missing
 marker table holds before provider calls and must be reviewed by custody.
+
+## Confined broker entry (no worker)
+
+A trusted, separately reviewed native host can call
+`launchConfinedNoteAssignments` without invoking the normal companion launcher.
+Pass the independently reviewed SHA-256 of the exact protected assignment
+configuration and the authenticated private provider described above. The
+ordinary `launchAssignments` entry cannot select note-only admission. A missing
+or replaced configuration, generic assignment profile, incomplete provider or
+loss of exact one-task note-only review holds before reading evidence or
+opening the vault, storage or listener. A matching hash is an integrity check,
+not evidence of current Roles or source authority; the existing checks still
+apply.
+
+This entry owns only the native assignment broker. Its private handle exposes
+the typed client, acceptance readback and close; it exports no loopback
+credential material or environment variables. The entry does not construct an
+assignment runner, register a CLI or start the dashboard, recovery, cloud
+fallback, schedules, successor work or any worker. The authenticated MCP
+provider, explicitly approved one-task runner and current protected scope
+still have to be supplied and validated separately. Do not copy fixture
+providers or use normal startup to fill a missing host.

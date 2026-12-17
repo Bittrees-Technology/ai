@@ -39,7 +39,10 @@ import { assignmentGatewayScope } from "../modules/task-sync/assignment-gateway-
 import { nativeAssignmentServiceClient } from "../modules/task-sync/assignment-service-native.js";
 import { digest } from "../modules/task-sync/proof-contract.js";
 import { exactOutcomeValidatorPin } from "../modules/task-sync/assignment-exact-validator.js";
-import { launchAssignments } from "../apps/companion/assignment-launch.js";
+import {
+  launchAssignments,
+  launchConfinedNoteAssignments,
+} from "../apps/companion/assignment-launch.js";
 import { NativeRuntimeCostBudget } from "../modules/task-sync/native-runtime-cost.js";
 const hash = (v: string | Buffer) =>
   createHash("sha256").update(v).digest("hex");
@@ -415,6 +418,12 @@ function fixture() {
       return req;
     }) as any,
   };
+  const unlock = async () => {
+    unlocks++;
+    return vault;
+  };
+  const reviewedHash = () =>
+    hash(readFileSync(join(directory, "native-assignments.json")));
   return {
     directory,
     vault,
@@ -428,16 +437,18 @@ function fixture() {
     unlocks: () => unlocks,
     networkCalls: () => networkCalls,
     setLeaseState: (state: string) => (leaseState = state),
-    launch: (provider?: Parameters<typeof launchAssignments>[4]) =>
-      launchAssignments(
+    reviewedHash,
+    launch: () => launchAssignments(directory, unlock, () => now, network),
+    launchConfined: (
+      provider: Parameters<typeof launchConfinedNoteAssignments>[2]["provider"],
+      reviewedConfigurationSha256 = reviewedHash(),
+    ) =>
+      launchConfinedNoteAssignments(
         directory,
-        async () => {
-          unlocks++;
-          return vault;
-        },
+        unlock,
+        { reviewedConfigurationSha256, provider },
         () => now,
         network,
-        provider,
       ),
     cleanup: () => rmSync(directory, { recursive: true, force: true }),
   };
@@ -1106,7 +1117,10 @@ test("selected note approval without private custody holds before evidence, vaul
     rmSync(join(f.directory, "native-assignments-evidence.json"));
     assert.equal(await f.launch(), null);
     assert.equal(
-      await f.launch({ offer: async () => {}, publish: async () => {} } as any),
+      await f.launchConfined({
+        offer: async () => {},
+        publish: async () => {},
+      } as any),
       null,
     );
     assert.equal(f.unlocks(), 0);
@@ -1117,9 +1131,52 @@ test("selected note approval without private custody holds before evidence, vaul
   }
 });
 
+test("confined note host holds generic or replaced configuration before vault, network or storage", async () => {
+  const f = fixture();
+  try {
+    let calls = 0;
+    const provider = {
+      async offer() {
+        calls++;
+      },
+      async publish() {
+        calls++;
+      },
+      async inspect() {
+        calls++;
+      },
+    };
+    rmSync(join(f.directory, "native-assignments-evidence.json"));
+    assert.equal(await f.launchConfined(provider), null);
+    f.config.review.completeTask = false;
+    Object.assign(f.config, {
+      requireCommittedNoteApproval: true,
+      nativeNoteAcceptance: {
+        journalId: randomUUID(),
+        pinDigest: "c".repeat(64),
+      },
+    });
+    f.save();
+    const reviewedHash = f.reviewedHash();
+    f.config.review.epoch = randomUUID();
+    f.save();
+    assert.equal(await f.launchConfined(provider, reviewedHash), null);
+    assert.equal(await f.launch(), null);
+    f.config.review.completeTask = true;
+    f.save();
+    assert.equal(await f.launchConfined(provider), null);
+    assert.equal(calls, 0);
+    assert.equal(f.unlocks(), 0);
+    assert.equal(f.networkCalls(), 0);
+    assert.equal(existsSync(join(f.directory, "assignment-service.db")), false);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("native launcher keeps acceptance readback private and holds on missing or changed journal identity", async () => {
   const f = fixture();
-  let service: Awaited<ReturnType<typeof f.launch>> | undefined;
+  let service: Awaited<ReturnType<typeof f.launchConfined>> | undefined;
   try {
     const id = f.assignment.assignmentId,
       epoch = f.config.review.epoch;
@@ -1139,7 +1196,7 @@ test("native launcher keeps acceptance readback private and holds on missing or 
     const ticket = randomUUID(),
       deadline = f.now + 1000;
     let calls = 0;
-    service = await f.launch({
+    service = await f.launchConfined({
       async offer(assignmentId) {
         assert.equal(assignmentId, id);
         calls++;
@@ -1166,7 +1223,7 @@ test("native launcher keeps acceptance readback private and holds on missing or 
     });
     assert.ok(service?.readNativeAcceptance);
     assert.equal(calls, 0);
-    const client = nativeAssignmentServiceClient(service.environment)!;
+    const client = service.client;
     const approval = await client.execute(
       { kind: "note-approval", epoch, assignmentId: id },
       AbortSignal.timeout(3000),
@@ -1191,9 +1248,10 @@ test("native launcher keeps acceptance readback private and holds on missing or 
       state: "unknown",
     });
     assert.equal(existsSync(join(f.directory, "assignment-service.db")), false);
-    assert.deepEqual(Object.keys(service.environment).sort(), [
-      "BITTREES_ASSIGNMENT_HELPER_TOKEN",
-      "BITTREES_ASSIGNMENT_HELPER_URL",
+    assert.deepEqual(Object.keys(service).sort(), [
+      "client",
+      "close",
+      "readNativeAcceptance",
     ]);
     assert.equal(f.networkCalls(), 0);
   } finally {
