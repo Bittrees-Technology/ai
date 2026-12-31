@@ -82,3 +82,41 @@ fallback, schedules, successor work or any worker. The authenticated MCP
 provider, explicitly approved one-task runner and current protected scope
 still have to be supplied and validated separately. Do not copy fixture
 providers or use normal startup to fill a missing host.
+
+## Passive readiness inspection
+
+`readNativeNoteReadiness` in `apps/companion/native-note-readiness.ts` is a
+private diagnostic for a **single preselected note-only assignment**. It has
+no route, listener, worker, polling client or credential lookup. A trusted
+native host can pass a previously reviewed target, independently pinned public
+verification keys and a single promise for a redacted JSON snapshot already
+being delivered. Leave the delivery absent when no passive source exists.
+Never pass a request through a supervisor that can restart or reconnect on
+failure. Do not call the approval provider to populate a status screen.
+
+The target includes the exact assignment and revision, enrolled principal,
+device, authority, source workspace, connection, credential digest, native
+epoch, runtime lease, original operation and protected configuration hash.
+Keep these private. Each observation signs `noteObservationMessage(body)`
+with `targetDigest = digest(target)`. The host must authenticate each source
+and pin the corresponding public key independently of the snapshot.
+
+| Private observation | Required evidence |
+| --- | --- |
+| central | Existing device enrollment matching the selected agent |
+| roles | Current runtime lease, its deadline and current permission |
+| workflows | Exact reviewed assignment or authenticated absence |
+| crm | Current note-only source consent for that task revision |
+
+These are proposed diagnostic projections. No deployed producer or live
+signing capability is assumed. The probe waits at most one second, checks
+freshness again on delivery and rejects observations aged 30 seconds or
+more. A missing row is unavailable. Only a verified Workflows observation
+can report `no-assignment`. A stale observation cannot establish revocation.
+The report contains status codes and `mayDispatch: false` even when every
+observation is current. The review state describes only its local time window.
+
+Live operation still requires the separate authenticated one-use approval
+provider and confined runner above, fresh per-action checks and independent
+receipt validation. Neither the supervisor's paired flag nor an old activation
+receipt establishes current permission.
